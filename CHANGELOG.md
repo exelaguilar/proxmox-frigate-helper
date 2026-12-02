@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1
+
+- Fix the install/repair summary line, which printed the NPU device path instead of the detector device, and list the new `frigate-helper` commands in it.
+
 ## 1.1.0
 
 - Intel NPU support (Core Ultra). The helper finds the NPU by PCI vendor (`/dev/accel/accel*`) and maps it into the container. New installs run detection on the NPU by default (Frigate's recommendation on Core Ultra), and video decoding stays on the GPU. `--repair` offers to map the NPU into existing containers.
