@@ -5,7 +5,7 @@
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8
 
-readonly HELPER_VERSION="1.1.0"
+readonly HELPER_VERSION="1.1.1"
 readonly FRIGATE_IMAGE_DEFAULT="ghcr.io/blakeblackshear/frigate:stable"
 readonly DEFAULT_ROOTFS_GB=32
 readonly MIN_ROOTFS_GB=24
@@ -1026,8 +1026,8 @@ print_install_summary() {
   local target_ct="$1" ct_hostname="$2" root_password="${3:-}" ct_ip admin_password=""
   ct_ip="$(pct exec "$target_ct" -- hostname -I 2>/dev/null | awk '{ print $1 }' || true)"
   admin_password="$(pct exec "$target_ct" -- /usr/local/bin/frigate-helper password 2>/dev/null | sed -n 's/^Last generated password: //p' || true)"
-  msg_ok "Frigate is healthy; object detection runs on the Intel ${NPU_NODE:+NPU}${NPU_NODE:-GPU} and video decoding on the Intel GPU."
-  printf '\nContainer: %s (%s); render device: %s\n' "$target_ct" "$ct_hostname" "$GPU_NODE"
+  msg_ok "Frigate is healthy (the health check above names the detector device)."
+  printf '\nContainer: %s (%s); render device: %s; NPU: %s\n' "$target_ct" "$ct_hostname" "$GPU_NODE" "${NPU_NODE:-not mapped}"
   printf 'Web UI (login required): https://%s:8971\n' "${ct_ip:-<CT-IP>}"
   if [[ -n "$admin_password" ]]; then
     printf 'Frigate login: admin / %s   (change it under Settings > Users)\n' "$admin_password"
@@ -1043,7 +1043,7 @@ print_install_summary() {
   printf 'Recordings: /media/frigate inside the CT (separate mount point, excluded from vzdump backups).\n'
   printf 'Read-only check from the host: bash %s --check %s\n' "$0" "$target_ct"
   printf 'Update with a snapshot first: bash %s --update %s\n' "$0" "$target_ct"
-  printf 'Service helper: pct exec %s -- /usr/local/bin/frigate-helper {status|restart|logs|healthcheck|update|backup|password}\n' "$target_ct"
+  printf 'Service helper: pct exec %s -- /usr/local/bin/frigate-helper {status|restart|logs|healthcheck|update|backup|password|set-detector|set-camera-login|expose-api}\n' "$target_ct"
   [[ -z "$SNAPSHOT_NAME" ]] || printf 'Rollback point: pct rollback %s %s (delete when satisfied: pct delsnapshot %s %s)\n' "$target_ct" "$SNAPSHOT_NAME" "$target_ct" "$SNAPSHOT_NAME"
   [[ -z "$root_password" ]] || printf 'Root console password: %s\n' "$root_password"
 }
@@ -1334,6 +1334,7 @@ TEMPLATE_PATH="$(pvesm path "$TEMPLATE_VOL" 2>/dev/null || true)"
 TEMPLATE_PRESENT=0
 if [[ -n "$TEMPLATE_PATH" && -f "$TEMPLATE_PATH" ]]; then TEMPLATE_PRESENT=1; fi
 
+DETECT_DEVICE=GPU; [[ -z "$NPU_NODE" ]] || DETECT_DEVICE=NPU
 PLAN="Create a NEW container with these settings?
 
 CTID: ${NEW_CTID}
@@ -1347,7 +1348,7 @@ Port 5000 (no login): $([[ "$API_BIND" == 0.0.0.0 ]] && printf 'exposed on LAN' 
 
 Template: ${TEMPLATE} ($([[ "$TEMPLATE_PRESENT" == 1 ]] && printf 'already cached' || printf 'will download to %s' "$TEMPLATE_STORAGE"))
 Frigate: ${FRIGATE_IMAGE_DEFAULT} (~3 GB, pulled during install)
-Validation: detection on the Intel ${NPU_NODE:+NPU}${NPU_NODE:-GPU}, VAAPI decoding on the GPU; install stops on failure and never uses CPU detection.
+Validation: detection on the Intel ${DETECT_DEVICE}, VAAPI decoding on the GPU; install stops on failure and never uses CPU detection.
 
 No container is created and no template is downloaded until you confirm. Existing guests are not modified."
 if ! whiptail --backtitle "$BACKTITLE" --title "CONFIRM INSTALLATION" --yesno "$PLAN" 26 80; then
