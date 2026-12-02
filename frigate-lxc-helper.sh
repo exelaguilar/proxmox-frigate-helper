@@ -779,7 +779,7 @@ StartLimitBurst=10
 [Service]
 Type=simple
 ExecStartPre=/usr/local/sbin/frigate-validate-config
-ExecStartPre=-/usr/bin/docker rm -f frigate
+ExecStartPre=-/bin/sh -c '/usr/bin/docker rm -f frigate >/dev/null 2>&1 || true'
 ExecStart=/usr/local/sbin/frigate-run
 ExecStop=/usr/bin/docker stop --time 30 frigate
 Restart=on-failure

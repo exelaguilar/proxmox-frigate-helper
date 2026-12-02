@@ -12,7 +12,7 @@ A normal run creates a **new** Debian 13 LXC and does not modify existing guests
 ## Install
 
 ```bash
-curl -fL https://raw.githubusercontent.com/exelaguilar/proxmox-frigate-helper/main/frigate-lxc-helper.sh -o /root/frigate-lxc-helper.sh
+curl -fL https://raw.githubusercontent.com/exelaguilar/proxmox-frigate-helper/v1.0.0/frigate-lxc-helper.sh -o /root/frigate-lxc-helper.sh
 less /root/frigate-lxc-helper.sh
 bash /root/frigate-lxc-helper.sh
 ```

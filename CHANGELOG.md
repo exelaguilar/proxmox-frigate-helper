@@ -11,3 +11,4 @@ First release.
 - Separate recordings disk at `/media/frigate`, excluded from vzdump backups.
 - Port 8971 (login) on the LAN; port 5000 (no login) stays inside the container unless exposed in Advanced Setup.
 - `--check`, `--update` (snapshot first) and `--repair` (snapshot first, keeps config and recordings) from the host. In the container: `update` and `frigate-helper`.
+- Tested on Proxmox VE 9.1.9 (kernel 6.17.2-1-pve) with an Intel Core Ultra 9 285H (Arc graphics, `8086:7d51`): Frigate 0.18.3 loaded SSDLite MobileNet v2 on `GPU`, and VAAPI used the iHD 25.2.6 driver. No cameras were attached, so detection speed under load is not measured yet.
