@@ -101,7 +101,7 @@ The service restarts on failure every 30 seconds. After 10 failed starts in 15 m
 
 ```bash
 bash /root/frigate-lxc-helper.sh --check <CTID>
-pct exec <CTID> -- frigate-helper status
+pct exec <CTID> -- /usr/local/bin/frigate-helper status
 pct exec <CTID> -- journalctl -u frigate -n 100 --no-pager
 pct exec <CTID> -- docker exec frigate vainfo --display drm --device /dev/dri/renderD128
 pct exec <CTID> -- /usr/local/sbin/frigate-healthcheck

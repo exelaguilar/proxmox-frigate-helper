@@ -818,8 +818,8 @@ IN_CONTAINER
   msg_info "Checking that Docker can run containers inside CT ${target_ct}"
   pct exec "$target_ct" -- docker info >/dev/null || die "Docker is not working inside CT ${target_ct}. See: pct exec ${target_ct} -- journalctl -u docker -n 50"
   msg_info "Pulling the Frigate image (about 3 GB on first install)"
-  pct exec "$target_ct" -- frigate-helper pull
-  pct exec "$target_ct" -- frigate-helper init-config
+  pct exec "$target_ct" -- /usr/local/bin/frigate-helper pull
+  pct exec "$target_ct" -- /usr/local/bin/frigate-helper init-config
   pct exec "$target_ct" -- systemctl enable frigate.service >/dev/null 2>&1
   pct exec "$target_ct" -- systemctl reset-failed frigate.service >/dev/null 2>&1 || true
   pct exec "$target_ct" -- systemctl restart frigate.service
@@ -837,14 +837,14 @@ update_notes_version() {
 print_install_summary() {
   local target_ct="$1" ct_hostname="$2" root_password="${3:-}" ct_ip admin_password=""
   ct_ip="$(pct exec "$target_ct" -- hostname -I 2>/dev/null | awk '{ print $1 }' || true)"
-  admin_password="$(pct exec "$target_ct" -- frigate-helper password 2>/dev/null | sed -n 's/^Last generated password: //p' || true)"
+  admin_password="$(pct exec "$target_ct" -- /usr/local/bin/frigate-helper password 2>/dev/null | sed -n 's/^Last generated password: //p' || true)"
   msg_ok "Frigate is healthy; object detection and video decoding use the Intel GPU."
   printf '\nContainer: %s (%s); render device: %s\n' "$target_ct" "$ct_hostname" "$GPU_NODE"
   printf 'Web UI (login required): https://%s:8971\n' "${ct_ip:-<CT-IP>}"
   if [[ -n "$admin_password" ]]; then
     printf 'Frigate login: admin / %s   (change it under Settings > Users)\n' "$admin_password"
   else
-    printf 'Frigate login: user admin; show the generated password with: pct exec %s -- frigate-helper password\n' "$target_ct"
+    printf 'Frigate login: user admin; show the generated password with: pct exec %s -- /usr/local/bin/frigate-helper password\n' "$target_ct"
   fi
   if [[ "$API_BIND" == 0.0.0.0 ]]; then
     printf 'Unauthenticated API for Home Assistant: http://%s:5000 (keep it on your trusted LAN)\n' "${ct_ip:-<CT-IP>}"
@@ -855,7 +855,7 @@ print_install_summary() {
   printf 'Recordings: /media/frigate inside the CT (separate mount point, excluded from vzdump backups).\n'
   printf 'Read-only check from the host: bash %s --check %s\n' "$0" "$target_ct"
   printf 'Update with a snapshot first: bash %s --update %s\n' "$0" "$target_ct"
-  printf 'Service helper: pct exec %s -- frigate-helper {status|restart|logs|healthcheck|update|backup|password}\n' "$target_ct"
+  printf 'Service helper: pct exec %s -- /usr/local/bin/frigate-helper {status|restart|logs|healthcheck|update|backup|password}\n' "$target_ct"
   [[ -z "$SNAPSHOT_NAME" ]] || printf 'Rollback point: pct rollback %s %s (delete when satisfied: pct delsnapshot %s %s)\n' "$target_ct" "$SNAPSHOT_NAME" "$target_ct" "$SNAPSHOT_NAME"
   [[ -z "$root_password" ]] || printf 'Root console password: %s\n' "$root_password"
 }
