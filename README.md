@@ -36,7 +36,7 @@ Default sizing: 6 cores, 8 GiB RAM, 2 GiB swap, 32 GiB root disk, 256 GiB record
 Run on the Proxmox VE host as root. Inspect the script before executing it. Download a tagged release rather than `main` so you know exactly which version you reviewed:
 
 ```bash
-curl -fL https://raw.githubusercontent.com/exelaguilar/proxmox-frigate-helper/v1.2.0/frigate-lxc-helper.sh -o /root/frigate-lxc-helper.sh
+curl -fL https://raw.githubusercontent.com/exelaguilar/proxmox-frigate-helper/v1.3.0/frigate-lxc-helper.sh -o /root/frigate-lxc-helper.sh
 less /root/frigate-lxc-helper.sh
 bash /root/frigate-lxc-helper.sh
 ```

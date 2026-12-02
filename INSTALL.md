@@ -12,14 +12,14 @@ A normal run creates a **new** Debian 13 LXC and does not modify existing guests
 ## Install
 
 ```bash
-curl -fL https://raw.githubusercontent.com/exelaguilar/proxmox-frigate-helper/v1.2.0/frigate-lxc-helper.sh -o /root/frigate-lxc-helper.sh
+curl -fL https://raw.githubusercontent.com/exelaguilar/proxmox-frigate-helper/v1.3.0/frigate-lxc-helper.sh -o /root/frigate-lxc-helper.sh
 less /root/frigate-lxc-helper.sh
 bash /root/frigate-lxc-helper.sh
 ```
 
 **Default Settings** uses the next free CTID with 6 cores, 8 GiB RAM, 2 GiB swap, a 32 GiB root disk, a 256 GiB recordings disk, DHCP on `vmbr0`, and port 5000 kept inside the container. **Advanced** lets you change each of these, plus static IPv4, VLAN, storage, and whether port 5000 is exposed.
 
-The installer shows a plan and creates nothing until you confirm. It then:
+The installer starts with an options menu (Default Install or Advanced Install), lists the chosen settings, and creates nothing until you confirm them. Progress is one line per step with a spinner. Command output goes to `/tmp/frigate-helper-<time>.log`; when a step fails, the end of that log is printed. Run `VERBOSE=yes bash /root/frigate-lxc-helper.sh` to see all output live. It then:
 
 1. Creates the unprivileged LXC with the recordings disk as `mp0` (`backup=0`) and sets a random root password over stdin.
 2. Installs Debian's `docker.io`, `python3-yaml` and the helper scripts, and upgrades Debian.

@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.3.0
+
+Looks and interaction now follow the Community Scripts style more closely. How Frigate is installed and checked is unchanged.
+
+- ASCII-art banner, with the helper version, OS and image underneath.
+- One line per step. A spinner runs while the step works, and a ✔️ line replaces it when it's done; failures show ✖️ in red and warnings 💡. Command output (apt, Docker, the image pull, `pct`) goes to `/tmp/frigate-helper-<time>.log`. When a step fails, the last 25 lines of that log are printed, along with the log's path. `VERBOSE=yes` shows everything live instead. The health check's result line, which names the detector device, is still shown.
+- The first dialog is an options menu (Default Install / Advanced Install / Exit Script) instead of a yes/no question.
+- The chosen settings are listed with an icon per line before the "CONFIRM SETTINGS" dialog, whose buttons are now Create LXC and Cancel.
+- The update and repair dialogs have Update/Repair and Cancel buttons. Cancelling prints "User exited script".
+- The closing summary now leads with 🚀 and the web UI URL, then the Frigate login, the Home Assistant port, the container and the useful commands.
+- `--check` uses the same ✔️/💡 lines, plus 🔹 for information.
+
 ## 1.2.0
 
 - `frigate-helper import-faces-immich`: imports faces from the people you've named in [Immich](https://immich.app) into Frigate's Face Library. It asks for the Immich address and an API key (typed hidden, never stored), picks the largest, clearest faces of each chosen person, crops each face out of the photo (so group photos don't add the wrong person), and uploads them through Frigate's face API.

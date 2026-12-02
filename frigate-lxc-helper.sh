@@ -5,7 +5,7 @@
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8
 
-readonly HELPER_VERSION="1.2.0"
+readonly HELPER_VERSION="1.3.0"
 readonly FRIGATE_IMAGE_DEFAULT="ghcr.io/blakeblackshear/frigate:stable"
 readonly DEFAULT_ROOTFS_GB=32
 readonly MIN_ROOTFS_GB=24
@@ -25,14 +25,101 @@ NPU_NODE=""
 API_BIND="127.0.0.1"
 CHECK_PROBLEMS=0
 
+# Colors and icons in the Community Scripts style. Icon names carry an ICON_
+# prefix so they never clash with settings such as GATEWAY or BRIDGE.
+readonly YW=$'\033[33m' YWB=$'\033[93m' BL=$'\033[36m' RD=$'\033[01;31m'
+readonly GN=$'\033[1;92m' DGN=$'\033[32m' BGN=$'\033[4;92m' BOLD=$'\033[1m' CL=$'\033[m'
+readonly BFR=$'\r\033[K' TAB="  "
+readonly ICON_OK="${TAB}✔️${TAB}" ICON_ERR="${TAB}✖️${TAB}" ICON_WARN="${TAB}💡${TAB}" ICON_NOTE="${TAB}🔹${TAB}"
+readonly ICON_WAIT="${TAB}⏳${TAB}" ICON_ID="${TAB}🆔${TAB}" ICON_OS="${TAB}🖥️${TAB}" ICON_TYPE="${TAB}📦${TAB}"
+readonly ICON_DISK="${TAB}💾${TAB}" ICON_CPU="${TAB}🧠${TAB}" ICON_RAM="${TAB}🛠️${TAB}" ICON_HOST="${TAB}🏠${TAB}"
+readonly ICON_BRIDGE="${TAB}🌉${TAB}" ICON_NET="${TAB}📡${TAB}" ICON_GW="${TAB}🌐${TAB}" ICON_VLAN="${TAB}🏷️${TAB}"
+readonly ICON_GPU="${TAB}🎮${TAB}" ICON_MODEL="${TAB}🤖${TAB}" ICON_ARGS="${TAB}🧩${TAB}"
+readonly ICON_GO="${TAB}🚀${TAB}" ICON_INFO="${TAB}💡${TAB}" ICON_KEY="${TAB}🔑${TAB}" ICON_SETTINGS="${TAB}⚙️${TAB}"
+
+# Like the Community Scripts $STD: command output goes to a log file and a
+# spinner shows progress. VERBOSE=yes prints everything instead.
+VERBOSE="${VERBOSE:-no}"
+LOG_FILE="/tmp/frigate-helper-$(date +%Y%m%d-%H%M%S).log"
+SPINNER_PID=""
+
 header_info() {
-  printf '\033[1;36m\n  Frigate NVR LXC\n  Personal Proxmox VE Helper v%s · Debian 13 · Official Docker image · Intel GPU\033[0m\n\n' "$HELPER_VERSION"
+  [[ -t 1 ]] && clear
+  printf '%s' "$BL"
+  cat <<'BANNER'
+    ______     _             __
+   / ____/____(_)___ _____ _/ /____
+  / /_  / ___/ / __ `/ __ `/ __/ _ \
+ / __/ / /  / / /_/ / /_/ / /_/  __/
+/_/   /_/  /_/\__, /\__,_/\__/\___/
+             /____/
+BANNER
+  printf '%s\n%sFrigate NVR LXC · Personal Proxmox VE Helper v%s · Debian 13 · Official Docker image · Intel GPU%s\n\n' \
+    "$CL" "$DGN" "$HELPER_VERSION" "$CL"
 }
 
-msg_info() { printf '\033[1;34m[INFO]\033[0m %s\n' "$*"; }
-msg_ok() { printf '\033[1;32m[OK]\033[0m %s\n' "$*"; }
-msg_warn() { printf '\033[1;33m[WARN]\033[0m %s\n' "$*" >&2; }
-msg_error() { printf '\033[1;31m[ERROR]\033[0m %s\n' "$*" >&2; }
+spinner_stop() {
+  if [[ -n "$SPINNER_PID" ]]; then
+    kill "$SPINNER_PID" 2>/dev/null || true
+    wait "$SPINNER_PID" 2>/dev/null || true
+    SPINNER_PID=""
+    printf '%s' "$BFR" >&2
+  fi
+}
+
+# Starts a step. msg_ok or msg_error replaces the line when the step ends.
+msg_info() {
+  local text="$*"
+  spinner_stop
+  if [[ -t 2 && "$VERBOSE" != yes ]] && (( BASH_SUBSHELL == 0 )); then
+    (
+      trap - ERR
+      frames='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+      i=0
+      while :; do
+        printf '%s %s %s%s%s' "$BFR" "${frames:i++%10:1}" "$YW" "$text" "$CL" >&2
+        sleep 0.1
+      done
+    ) &
+    SPINNER_PID=$!
+  else
+    printf '%s%s%s%s\n' "$ICON_WAIT" "$YW" "$text" "$CL" >&2
+  fi
+}
+msg_ok() { spinner_stop; printf '%s%s%s%s%s\n' "$BFR" "$ICON_OK" "$GN" "$*" "$CL"; }
+msg_note() { spinner_stop; printf '%s%s\n' "$ICON_NOTE" "$*"; }
+msg_warn() { spinner_stop; printf '%s%s%s%s\n' "$ICON_WARN" "$YWB" "$*" "$CL" >&2; }
+msg_error() { spinner_stop; printf '%s%s%s%s%s\n' "$BFR" "$ICON_ERR" "$RD" "$*" "$CL" >&2; }
+die() { msg_error "$*"; print_ct_context; exit 1; }
+
+# Prints one "icon  Label: value" settings line.
+setting_line() { printf '%s%s%s: %s%s%s\n' "$1" "$BOLD$DGN" "$2" "$BGN" "$3" "$CL"; }
+
+# Runs a command with its output in $LOG_FILE (unless VERBOSE=yes). On
+# failure the end of the log is shown, so errors are never hidden.
+run_quiet() {
+  local rc=0
+  if [[ "$VERBOSE" == yes ]]; then
+    spinner_stop
+    "$@"
+    return
+  fi
+  "$@" >>"$LOG_FILE" 2>&1 || rc=$?
+  if (( rc != 0 )); then
+    msg_error "'$1 ${2:-}' failed (exit ${rc}). Last lines of ${LOG_FILE}:"
+    tail -n 25 "$LOG_FILE" >&2
+  fi
+  return "$rc"
+}
+
+# whiptail draws over the terminal, so any running spinner stops first.
+whiptail() { spinner_stop; command whiptail "$@"; }
+
+exit_script() {
+  spinner_stop
+  printf '%s%sUser exited script%s\n' "$ICON_ERR" "$RD" "$CL"
+  exit 0
+}
 die() { msg_error "$*"; print_ct_context; exit 1; }
 
 usage() {
@@ -41,6 +128,8 @@ Usage: $0                  Create a new Frigate LXC (interactive)
        $0 --repair CTID    Reinstall Docker and the helper scripts in an existing helper LXC; keeps config and recordings
        $0 --update CTID    Snapshot the LXC, then run its in-container update and GPU health check
        $0 --check CTID     Read-only report of the LXC's Frigate/GPU state (changes nothing)
+
+Command output goes to a log in /tmp. Run with VERBOSE=yes to see it live.
 EOF
   exit 2
 }
@@ -62,10 +151,12 @@ on_error() {
   local status="$1" line="$2"
   trap - ERR
   msg_error "Stopped at line ${line} (exit ${status})."
+  [[ -s "$LOG_FILE" ]] && msg_error "Full output of this run: ${LOG_FILE}"
   print_ct_context
   exit "$status"
 }
 trap 'on_error "$?" "$LINENO"' ERR
+trap 'spinner_stop' EXIT
 
 # ---------------------------------------------------------------------------
 # Host checks
@@ -103,7 +194,7 @@ host_gpu_check() {
     driver=""
     if [[ -L "$pci_dir/driver" ]]; then driver="$(basename "$(readlink -f "$pci_dir/driver")")"; fi
     found=1
-    msg_info "Intel display device ${vendor}:${device}; host driver: ${driver:-unbound}; kernel: ${kernel}"
+    msg_ok "Intel GPU ${vendor#0x}:${device#0x} (host driver: ${driver:-unbound}, kernel ${kernel})"
   done
   (( found == 1 )) || die "No Intel PCI display device was found. This helper requires an Intel GPU on the Proxmox host."
 }
@@ -274,9 +365,9 @@ take_snapshot() {
   local ct="$1" reason="$2" name
   name="frigate-${reason}-$(date +%Y%m%d-%H%M%S)"
   msg_info "Creating snapshot ${name} of CT ${ct}"
-  if pct snapshot "$ct" "$name" --description "Before Frigate helper ${reason} (helper v${HELPER_VERSION})"; then
+  if run_quiet pct snapshot "$ct" "$name" --description "Before Frigate helper ${reason} (helper v${HELPER_VERSION})"; then
     SNAPSHOT_NAME="$name"
-    msg_ok "Snapshot ${name} created. Remove it later with: pct delsnapshot ${ct} ${name}"
+    msg_ok "Created snapshot ${name}"
     return 0
   fi
   if whiptail --backtitle "$BACKTITLE" --defaultno --title "SNAPSHOT FAILED" \
@@ -333,20 +424,37 @@ ask_default() {
 }
 
 start_script() {
-  local result=0
-  if whiptail --backtitle "$BACKTITLE" --title "SETUP MODE" \
-    --yesno "Use Default Settings?
+  local choice
+  choice="$(whiptail --backtitle "$BACKTITLE" --title "FRIGATE LXC OPTIONS" \
+    --ok-button "Select" --cancel-button "Exit Script" \
+    --menu "\nChoose how to create the Frigate container:" 14 80 2 \
+    "1" "Default Install   (6 cores, 8 GiB RAM, 32+${DEFAULT_MEDIA_GB} GiB disks, DHCP)" \
+    "2" "Advanced Install  (resources, disks, static IP/VLAN, HA port, detector)" \
+    3>&1 1>&2 2>&3)" || exit_script
+  case "$choice" in
+    1) MODE="default" ;;
+    2) MODE="advanced" ;;
+    *) exit_script ;;
+  esac
+  printf '%s%sUsing %s Settings%s\n' "$ICON_SETTINGS" "$BOLD$BL" "${MODE^}" "$CL"
+}
 
-Default: next free CTID, 6 cores, 8 GiB RAM, 32 GiB root disk, ${DEFAULT_MEDIA_GB} GiB recordings disk, DHCP on vmbr0, port 5000 local-only.
-Advanced: edit CT resources, disks, network (static IP/VLAN), storage, and the Home Assistant port." \
-    --no-button "Advanced" 13 78; then
-    MODE="default"
-  else
-    result=$?
-    (( result == 1 )) || die "Setup mode selection cancelled."
-    MODE="advanced"
-  fi
-  msg_info "Using ${MODE^} Settings"
+# Lists the chosen settings the way Community Scripts does before creation.
+echo_settings() {
+  setting_line "$ICON_ID" "Container ID" "$NEW_CTID"
+  setting_line "$ICON_OS" "Operating System" "Debian 13"
+  setting_line "$ICON_TYPE" "Container Type" "Unprivileged"
+  setting_line "$ICON_DISK" "Disk Size" "${ROOTFS_GB} GiB root + ${MEDIA_GB} GiB recordings on ${ROOT_STORAGE}"
+  setting_line "$ICON_CPU" "CPU Cores" "$CORES"
+  setting_line "$ICON_RAM" "RAM Size" "${MEMORY} MiB (+${SWAP} MiB swap)"
+  setting_line "$ICON_HOST" "Hostname" "$CT_HOSTNAME"
+  setting_line "$ICON_BRIDGE" "Bridge" "$BRIDGE"
+  setting_line "$ICON_NET" "IPv4" "$NET_IP"
+  [[ -z "$GATEWAY" ]] || setting_line "$ICON_GW" "Gateway" "$GATEWAY"
+  [[ -z "$VLAN" ]] || setting_line "$ICON_VLAN" "VLAN Tag" "$VLAN"
+  setting_line "$ICON_GPU" "GPU" "${GPU_NODE} (video decoding)"
+  setting_line "$ICON_MODEL" "Object Detection" "Intel ${DETECT_DEVICE}${NPU_NODE:+ (${NPU_NODE})}"
+  setting_line "$ICON_ARGS" "Port 5000 (no login)" "$([[ "$API_BIND" == 0.0.0.0 ]] && printf 'exposed on LAN' || printf 'container-only')"
 }
 
 choose_storage() {
@@ -379,7 +487,7 @@ choose_storage() {
   printf '%s\n' "${usable[@]}" | grep -Fxq "$selected" || die "Storage '$selected' does not meet the active/free-space requirements for '$content'."
   free_kib="$(storage_free_kib "$selected" "$content")" || die "Could not read free space for storage '$selected'."
   free_gib=$((free_kib / 1024 / 1024))
-  msg_info "$label storage: $selected (${free_gib} GiB free)" >&2
+  msg_ok "$label storage: $selected (${free_gib} GiB free)" >&2
   printf '%s' "$selected"
 }
 
@@ -401,8 +509,8 @@ install_frigate() {
   root_free_kib="$(pct exec "$target_ct" -- df -Pk / | awk 'NR == 2 { print $4 }')"
   [[ "$root_free_kib" =~ ^[0-9]+$ ]] || die "Could not determine free root-disk space inside CT ${target_ct}."
   (( root_free_kib >= 10 * 1024 * 1024 )) || die "CT ${target_ct} needs at least 10 GiB free on / for Docker and the Frigate image; it has $((root_free_kib / 1024 / 1024)) GiB."
-  msg_info "Installing Docker and the Frigate helper scripts in CT ${target_ct}"
-  pct exec "$target_ct" -- env \
+  msg_info "Installing Docker and the Frigate helper scripts"
+  run_quiet pct exec "$target_ct" -- env \
     HELPER_VERSION="$HELPER_VERSION" \
     CTID="$target_ct" \
     GPU_NODE="$GPU_NODE" \
@@ -1144,6 +1252,7 @@ systemctl daemon-reload
 systemctl restart container-getty@1.service
 apt-get clean
 IN_CONTAINER
+  msg_ok "Installed Docker and the Frigate helper scripts"
 
   render_gid="$(pct exec "$target_ct" -- cat /etc/frigate-helper/render.gid | tr -d '[:space:]')"
   [[ "$render_gid" =~ ^[0-9]+$ ]] || die "Could not determine the LXC render-group GID for CT ${target_ct}."
@@ -1161,37 +1270,51 @@ IN_CONTAINER
   fi
   features_need_change "$target_ct" && needs_restart=1
   if (( needs_restart )); then
+    msg_info "Mapping the Intel GPU${NPU_NODE:+ and NPU} to the container's render group (GID ${render_gid})"
     pct exec "$target_ct" -- systemctl stop frigate.service >/dev/null 2>&1 || true
     if ct_running "$target_ct"; then
       pct shutdown "$target_ct" --timeout 60 >/dev/null 2>&1 || true
-      if ct_running "$target_ct"; then pct stop "$target_ct"; fi
+      if ct_running "$target_ct"; then run_quiet pct stop "$target_ct"; fi
     fi
     ensure_lxc_features "$target_ct"
-    msg_info "Mapping ${GPU_NODE} as ${slot} to the LXC render group (GID ${render_gid})"
-    pct set "$target_ct" "--${slot}" "$desired"
+    run_quiet pct set "$target_ct" "--${slot}" "$desired"
     if [[ -n "$NPU_NODE" ]]; then
-      msg_info "Mapping NPU ${NPU_NODE} as ${npu_slot} to the LXC render group (GID ${render_gid})"
-      pct set "$target_ct" "--${npu_slot}" "$npu_desired"
+      run_quiet pct set "$target_ct" "--${npu_slot}" "$npu_desired"
     fi
-    pct start "$target_ct"
+    run_quiet pct start "$target_ct"
     wait_for_ct "$target_ct" || die "CT ${target_ct} did not restart after applying its device mappings."
+    msg_ok "Mapped ${GPU_NODE} as ${slot}${NPU_NODE:+ and ${NPU_NODE} as ${npu_slot}} (render group GID ${render_gid})"
   else
-    msg_ok "Device mappings and LXC features already correct; no container restart needed"
+    msg_ok "Device mappings and LXC features already correct; no restart needed"
   fi
 
   pct exec "$target_ct" -- test -c "$GPU_NODE" || die "${GPU_NODE} is not present inside CT ${target_ct}."
   if [[ -n "$NPU_NODE" ]]; then
     pct exec "$target_ct" -- test -c "$NPU_NODE" || die "${NPU_NODE} is not present inside CT ${target_ct}."
   fi
-  msg_info "Checking that Docker can run containers inside CT ${target_ct}"
-  pct exec "$target_ct" -- docker info >/dev/null || die "Docker is not working inside CT ${target_ct}. See: pct exec ${target_ct} -- journalctl -u docker -n 50"
+  msg_info "Checking that Docker can run containers"
+  pct exec "$target_ct" -- docker info >/dev/null 2>&1 || die "Docker is not working inside CT ${target_ct}. See: pct exec ${target_ct} -- journalctl -u docker -n 50"
+  msg_ok "Docker is working"
   msg_info "Pulling the Frigate image (about 3 GB on first install)"
-  pct exec "$target_ct" -- /usr/local/bin/frigate-helper pull
-  pct exec "$target_ct" -- /usr/local/bin/frigate-helper init-config
+  run_quiet pct exec "$target_ct" -- /usr/local/bin/frigate-helper pull
+  run_quiet pct exec "$target_ct" -- /usr/local/bin/frigate-helper init-config
+  msg_ok "Pulled the Frigate image"
+  msg_info "Starting Frigate"
   pct exec "$target_ct" -- systemctl enable frigate.service >/dev/null 2>&1
   pct exec "$target_ct" -- systemctl reset-failed frigate.service >/dev/null 2>&1 || true
-  pct exec "$target_ct" -- systemctl restart frigate.service
-  pct exec "$target_ct" -- /usr/local/sbin/frigate-healthcheck
+  run_quiet pct exec "$target_ct" -- systemctl restart frigate.service
+  msg_ok "Started Frigate"
+  msg_info "Checking detection and video decoding on Intel hardware"
+  local health=""
+  if ! health="$(pct exec "$target_ct" -- /usr/local/sbin/frigate-healthcheck 2>&1)"; then
+    printf '%s\n' "$health" >>"$LOG_FILE"
+    msg_error "The Frigate health check failed:"
+    printf '%s\n' "$health" | tail -n 25 >&2
+    return 1
+  fi
+  printf '%s\n' "$health" >>"$LOG_FILE"
+  health="$(sed -n 's/^\[OK\] //p' <<<"$health" | tail -n 1)"
+  msg_ok "${health:-Frigate is healthy on Intel hardware}"
 }
 
 update_notes_version() {
@@ -1206,26 +1329,31 @@ print_install_summary() {
   local target_ct="$1" ct_hostname="$2" root_password="${3:-}" ct_ip admin_password=""
   ct_ip="$(pct exec "$target_ct" -- hostname -I 2>/dev/null | awk '{ print $1 }' || true)"
   admin_password="$(pct exec "$target_ct" -- /usr/local/bin/frigate-helper password 2>/dev/null | sed -n 's/^Last generated password: //p' || true)"
-  msg_ok "Frigate is healthy (the health check above names the detector device)."
-  printf '\nContainer: %s (%s); render device: %s; NPU: %s\n' "$target_ct" "$ct_hostname" "$GPU_NODE" "${NPU_NODE:-not mapped}"
-  printf 'Web UI (login required): https://%s:8971\n' "${ct_ip:-<CT-IP>}"
+  local done_text="setup has been successfully initialized!"
+  [[ "$ACTION" == repair ]] && done_text="repair completed successfully!"
+  msg_ok "Completed successfully!"
+  printf '\n%s%sFrigate %s%s\n' "$ICON_GO" "$GN" "$done_text" "$CL"
+  printf '%s%sAccess it using the following URL:%s\n' "$ICON_INFO" "$YW" "$CL"
+  printf '%s%shttps://%s:8971%s\n' "$ICON_GW" "$BGN" "${ct_ip:-<CT-IP>}" "$CL"
   if [[ -n "$admin_password" ]]; then
-    printf 'Frigate login: admin / %s   (change it under Settings > Users)\n' "$admin_password"
+    setting_line "$ICON_KEY" "Frigate login" "admin / ${admin_password} (change it under Settings > Users)"
   else
-    printf 'Frigate login: user admin; show the generated password with: pct exec %s -- /usr/local/bin/frigate-helper password\n' "$target_ct"
+    setting_line "$ICON_KEY" "Frigate login" "admin; show the password with: pct exec ${target_ct} -- frigate-helper password"
   fi
   if [[ "$API_BIND" == 0.0.0.0 ]]; then
-    printf 'Unauthenticated API for Home Assistant: http://%s:5000 (keep it on your trusted LAN)\n' "${ct_ip:-<CT-IP>}"
+    setting_line "$ICON_ARGS" "Home Assistant API (no login)" "http://${ct_ip:-<CT-IP>}:5000"
   else
-    printf 'Port 5000 (unauthenticated API) is only reachable inside the container.\n'
+    setting_line "$ICON_ARGS" "Port 5000 (no login)" "container-only"
   fi
-  printf 'Config: /opt/frigate/config/config.yml inside the CT. Add cameras in the web UI.\n'
-  printf 'Recordings: /media/frigate inside the CT (separate mount point, excluded from vzdump backups).\n'
-  printf 'Read-only check from the host: bash %s --check %s\n' "$0" "$target_ct"
-  printf 'Update with a snapshot first: bash %s --update %s\n' "$0" "$target_ct"
-  printf 'Service helper: pct exec %s -- /usr/local/bin/frigate-helper {status|restart|logs|healthcheck|update|backup|password|set-detector|set-camera-login|import-faces-immich|expose-api}\n' "$target_ct"
-  [[ -z "$SNAPSHOT_NAME" ]] || printf 'Rollback point: pct rollback %s %s (delete when satisfied: pct delsnapshot %s %s)\n' "$target_ct" "$SNAPSHOT_NAME" "$target_ct" "$SNAPSHOT_NAME"
-  [[ -z "$root_password" ]] || printf 'Root console password: %s\n' "$root_password"
+  setting_line "$ICON_ID" "Container" "${target_ct} (${ct_hostname}), GPU ${GPU_NODE}, NPU ${NPU_NODE:-not mapped}"
+  [[ -z "$root_password" ]] || setting_line "$ICON_KEY" "Root console password" "$root_password"
+  printf '\n%sConfig:%s /opt/frigate/config/config.yml inside the CT. Add cameras in the web UI.\n' "$BOLD" "$CL"
+  printf '%sRecordings:%s /media/frigate inside the CT (separate disk, excluded from vzdump backups).\n' "$BOLD" "$CL"
+  printf '\n%sUseful commands (on this host):%s\n' "$BOLD" "$CL"
+  printf '  bash %s --check %s      read-only health report\n' "$0" "$target_ct"
+  printf '  bash %s --update %s     snapshot, then update Debian, Docker and Frigate\n' "$0" "$target_ct"
+  printf '  pct exec %s -- frigate-helper {status|restart|logs|healthcheck|update|backup|password|set-detector|set-camera-login|import-faces-immich|expose-api}\n' "$target_ct"
+  [[ -z "$SNAPSHOT_NAME" ]] || printf '  pct rollback %s %s   (undo; delete it when satisfied: pct delsnapshot %s %s)\n' "$target_ct" "$SNAPSHOT_NAME" "$target_ct" "$SNAPSHOT_NAME"
 }
 
 # ---------------------------------------------------------------------------
@@ -1236,7 +1364,7 @@ check_report() {
   local level="$1"; shift
   case "$level" in
     ok) msg_ok "$*" ;;
-    info) msg_info "$*" ;;
+    info) msg_note "$*" ;;
     *) msg_warn "$*"; CHECK_PROBLEMS=$((CHECK_PROBLEMS + 1)) ;;
   esac
 }
@@ -1246,7 +1374,7 @@ run_check() {
   validate_ctid_format "$ct"
   [[ -f "/etc/pve/lxc/${ct}.conf" ]] || die "LXC ${ct} does not exist on this node."
   ct_running "$ct" || die "LXC ${ct} is not running; nothing to inspect."
-  msg_info "Read-only check of CT ${ct} ($(ct_config_value "$ct" hostname)); nothing will be changed."
+  msg_note "Read-only check of CT ${ct} ($(ct_config_value "$ct" hostname)); nothing will be changed."
 
   value="$(ct_marker_version "$ct")"
   if [[ -z "$value" ]]; then check_report warn "No helper marker (/etc/frigate-helper/proxmox-helper-managed)."
@@ -1363,17 +1491,18 @@ if [[ "$ACTION" == update ]]; then
   CTID="$TARGET_CT"
   validate_existing_ct "$CTID" update
   if ! whiptail --backtitle "$BACKTITLE" --title "UPDATE CONTAINER" \
+    --yes-button "Update" --no-button "Cancel" \
     --yesno "Snapshot CT ${CTID} (${EXISTING_HOSTNAME}), then run its in-container update?
 
 The update upgrades Debian and Docker, pulls the newest Frigate stable image, backs up the Frigate config if the image changed, restarts Frigate, and runs the GPU-only health check. If the check fails, the snapshot is your rollback point." 15 78; then
-    msg_info "Update cancelled; no changes were made."
-    exit 0
+    exit_script
   fi
   take_snapshot "$CTID" update
   CT_TOUCHED=1
-  pct exec "$CTID" -- /usr/local/bin/frigate-helper update
-  msg_ok "Update completed and the GPU health check passed."
-  [[ -z "$SNAPSHOT_NAME" ]] || msg_info "When satisfied, remove the snapshot: pct delsnapshot ${CTID} ${SNAPSHOT_NAME}"
+  msg_info "Updating Debian, Docker and the Frigate image, then checking health"
+  run_quiet pct exec "$CTID" -- /usr/local/bin/frigate-helper update
+  msg_ok "Updated CT ${CTID}; detection and decoding passed on Intel hardware"
+  [[ -z "$SNAPSHOT_NAME" ]] || msg_note "When satisfied, remove the snapshot: pct delsnapshot ${CTID} ${SNAPSHOT_NAME}"
   exit 0
 fi
 
@@ -1390,6 +1519,7 @@ Map it into the container? Frigate recommends the NPU for object detection on Co
     fi
   fi
   if ! whiptail --backtitle "$BACKTITLE" --title "REPAIR EXISTING CONTAINER" \
+    --yes-button "Repair" --no-button "Cancel" --scrolltext \
     --yesno "Reinstall Docker and the helper scripts inside CT ${CTID} (${EXISTING_HOSTNAME})?
 
 - A snapshot is taken first (you can roll back).
@@ -1399,22 +1529,20 @@ Map it into the container? Frigate recommends the NPU for object detection on Co
 - Frigate is unavailable while it restarts.
 
 No new container will be created." 18 80; then
-    msg_info "Repair cancelled; no changes were made."
-    exit 0
+    exit_script
   fi
   take_snapshot "$CTID" repair
   CT_TOUCHED=1
   install_frigate "$CTID"
   update_notes_version "$CTID"
-  msg_ok "Repair completed; detection and decoding were validated on Intel hardware."
   print_install_summary "$CTID" "$(ct_config_value "$CTID" hostname)"
   exit 0
 fi
 
 GPU_NODE="$(find_intel_render_node)" || die "No Intel /dev/dri/renderD* node was found on the host. No changes made."
-msg_info "Intel render node: ${GPU_NODE}"
+msg_ok "Intel render node: ${GPU_NODE}"
 if NPU_NODE="$(find_intel_npu_node)"; then
-  msg_info "Intel NPU: ${NPU_NODE} (object detection will use it by default)"
+  msg_ok "Intel NPU: ${NPU_NODE} (object detection will use it by default)"
 else
   NPU_NODE=""
 fi
@@ -1505,21 +1633,22 @@ fi
 ROOT_STORAGE="$(choose_storage 'Container disks (root + recordings)' rootdir local-lvm "$((ROOTFS_GB + MEDIA_GB + MIN_ROOT_STORAGE_FREE_GB))")"
 TEMPLATE_STORAGE="$(choose_storage 'Debian template' vztmpl local "$MIN_TEMPLATE_STORAGE_FREE_GB")"
 
-msg_info "Refreshing Proxmox template catalog"
-pveam update
+msg_info "Refreshing the Proxmox template catalog"
+run_quiet pveam update
 TEMPLATE="$(pveam available --section system | awk 'NF >= 2 && $2 ~ /^debian-13-standard_.*_amd64\.tar\.(zst|gz|xz)$/ { print $2 }' | sort -V | tail -n1)"
 [[ -n "$TEMPLATE" ]] || die "Could not find a Debian 13 amd64 LXC template."
 TEMPLATE_VOL="${TEMPLATE_STORAGE}:vztmpl/${TEMPLATE}"
 TEMPLATE_PATH="$(pvesm path "$TEMPLATE_VOL" 2>/dev/null || true)"
 TEMPLATE_PRESENT=0
 if [[ -n "$TEMPLATE_PATH" && -f "$TEMPLATE_PATH" ]]; then TEMPLATE_PRESENT=1; fi
+msg_ok "Found template ${TEMPLATE}"
 
 DETECT_DEVICE=GPU; [[ -z "$NPU_NODE" ]] || DETECT_DEVICE=NPU
+echo_settings
+
 PLAN="Create a NEW container with these settings?
 
-CTID: ${NEW_CTID}
-Hostname: ${CT_HOSTNAME}
-CPU: ${CORES} cores    RAM: ${MEMORY} MiB    Swap: ${SWAP} MiB
+CTID ${NEW_CTID} (${CT_HOSTNAME}) · ${CORES} cores · ${MEMORY} MiB RAM · ${SWAP} MiB swap
 Root disk: ${ROOTFS_GB} GiB on ${ROOT_STORAGE}
 Recordings: ${MEDIA_GB} GiB on ${ROOT_STORAGE} at /media/frigate (not in vzdump backups)
 Network: ${NET0}
@@ -1530,23 +1659,25 @@ Template: ${TEMPLATE} ($([[ "$TEMPLATE_PRESENT" == 1 ]] && printf 'already cache
 Frigate: ${FRIGATE_IMAGE_DEFAULT} (~3 GB, pulled during install)
 Validation: detection on the Intel ${DETECT_DEVICE}, VAAPI decoding on the GPU; install stops on failure and never uses CPU detection.
 
-No container is created and no template is downloaded until you confirm. Existing guests are not modified."
-if ! whiptail --backtitle "$BACKTITLE" --title "CONFIRM INSTALLATION" --yesno "$PLAN" 26 80; then
-  msg_info "Cancelled; no container was created."
-  exit 0
+Nothing is created or downloaded until you confirm. Existing guests are not modified."
+if ! whiptail --backtitle "$BACKTITLE" --title "CONFIRM SETTINGS" \
+  --yes-button "Create LXC" --no-button "Cancel" --scrolltext --yesno "$PLAN" 24 80; then
+  exit_script
 fi
+printf '%s%sCreating a Frigate LXC using the above %s settings%s\n' "$ICON_GO" "$BOLD$BL" "$MODE" "$CL"
 
 if (( TEMPLATE_PRESENT == 0 )); then
-  msg_info "Downloading Debian template ${TEMPLATE} to ${TEMPLATE_STORAGE}"
-  pveam download "$TEMPLATE_STORAGE" "$TEMPLATE"
+  msg_info "Downloading Debian template ${TEMPLATE}"
+  run_quiet pveam download "$TEMPLATE_STORAGE" "$TEMPLATE"
   TEMPLATE_PATH="$(pvesm path "$TEMPLATE_VOL" 2>/dev/null || true)"
   [[ -n "$TEMPLATE_PATH" && -f "$TEMPLATE_PATH" ]] || die "Template download completed but the archive is missing from ${TEMPLATE_STORAGE}."
+  msg_ok "Downloaded Debian template to ${TEMPLATE_STORAGE}"
 fi
 
 ROOT_PASSWORD="$(openssl rand -hex 20)"
 
-msg_info "Creating CT ${NEW_CTID}; existing containers and VMs are not modified"
-pct create "$NEW_CTID" "$TEMPLATE_VOL" \
+msg_info "Creating LXC container ${NEW_CTID}"
+run_quiet pct create "$NEW_CTID" "$TEMPLATE_VOL" \
   --description "Frigate NVR; personal helper v${HELPER_VERSION}" \
   --features nesting=1,keyctl=1 \
   --ostype debian \
@@ -1563,12 +1694,13 @@ pct create "$NEW_CTID" "$TEMPLATE_VOL" \
 CTID="$NEW_CTID"
 CT_TOUCHED=1
 
-msg_ok "Container ${CTID} created; the Intel render device is mapped during setup"
-pct start "$CTID"
+msg_ok "Created LXC container ${CTID}"
 
-msg_info "Waiting for Debian container to boot"
+msg_info "Starting LXC container"
+run_quiet pct start "$CTID"
 wait_for_ct "$CTID" || die "CT ${CTID} did not become ready."
 printf 'root:%s\n' "$ROOT_PASSWORD" | pct exec "$CTID" -- chpasswd
+msg_ok "Started LXC container"
 
 install_frigate "$CTID"
 
