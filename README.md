@@ -36,7 +36,7 @@ Default sizing: 6 cores, 8 GiB RAM, 2 GiB swap, 32 GiB root disk, 256 GiB record
 Run on the Proxmox VE host as root. Inspect the script before executing it. Download a tagged release rather than `main` so you know exactly which version you reviewed:
 
 ```bash
-curl -fL https://raw.githubusercontent.com/exelaguilar/proxmox-frigate-helper/v1.1.1/frigate-lxc-helper.sh -o /root/frigate-lxc-helper.sh
+curl -fL https://raw.githubusercontent.com/exelaguilar/proxmox-frigate-helper/v1.2.0/frigate-lxc-helper.sh -o /root/frigate-lxc-helper.sh
 less /root/frigate-lxc-helper.sh
 bash /root/frigate-lxc-helper.sh
 ```
@@ -57,6 +57,8 @@ Install the [Frigate integration](https://docs.frigate.video/integrations/home-a
 
 - use `https://<CT-IP>:8971` with a Frigate username and password, or
 - run `frigate-helper expose-api on` in the container (or choose **Yes** in Advanced Setup), then use `http://<CT-IP>:5000`. Only do that on a trusted LAN.
+
+For face recognition, `frigate-helper import-faces-immich` seeds Frigate's Face Library from the people you've named in [Immich](https://immich.app). See [Face recognition](INSTALL.md#face-recognition).
 
 Frigate pairs well with the [OVMS vision model](https://github.com/exelaguilar/proxmox-ovms-helper): Frigate decides *when* a person or car shows up, and LLM Vision with OVMS describes *what* happened.
 

@@ -5,7 +5,7 @@
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8
 
-readonly HELPER_VERSION="1.1.1"
+readonly HELPER_VERSION="1.2.0"
 readonly FRIGATE_IMAGE_DEFAULT="ghcr.io/blakeblackshear/frigate:stable"
 readonly DEFAULT_ROOTFS_GB=32
 readonly MIN_ROOTFS_GB=24
@@ -429,7 +429,8 @@ getent hosts deb.debian.org >/dev/null 2>&1 || { echo "No working DNS/network in
 
 for managed in /etc/systemd/system/frigate.service /etc/frigate-helper/frigate.env /etc/frigate-helper/proxmox-helper-managed \
   /usr/local/bin/frigate-helper /usr/local/sbin/frigate-run /usr/local/sbin/frigate-healthcheck /usr/local/sbin/frigate-validate-config \
-  /usr/bin/update /etc/profile.d/00-frigate-details.sh /etc/systemd/system/container-getty@1.service.d/override.conf; do
+  /usr/bin/update /etc/profile.d/00-frigate-details.sh /etc/systemd/system/container-getty@1.service.d/override.conf \
+  /usr/local/lib/frigate-helper/immich-faces-to-frigate.py; do
   if [[ -e "$managed" ]]; then
     mkdir -p "$BACKUP_DIR"
     cp -a --parents -- "$managed" "$BACKUP_DIR/"
@@ -600,6 +601,9 @@ cat >/usr/local/sbin/frigate-healthcheck <<'HEALTHCHECK'
 set -Eeuo pipefail
 readonly API="http://127.0.0.1:5000/api"
 readonly WAIT_SECONDS=900
+# --no-restart: report only (used by the host's read-only --check).
+NO_RESTART=0
+[[ "${1:-}" == "--no-restart" ]] && NO_RESTART=1
 # shellcheck disable=SC1091
 . /etc/frigate-helper/frigate.env
 ALLOWED_DEVICES='^GPU(\.[0-9]+)?$'
@@ -708,10 +712,36 @@ check_vaapi() {
   grep -m1 -i 'Driver version' <<<"$output" || true
 }
 
+# Frigate downloads the face recognition models in the background on the first
+# start with face_recognition enabled, but builds the recognizer before they
+# arrive and never retries, so recognition silently returns nothing until the
+# next restart. Restart once when the models are newer than the container.
+check_face_models() {
+  local enabled started landmark=/opt/frigate/config/model_cache/facedet/landmarkdet.yaml deadline
+  enabled="$(curl -fsS --max-time 10 "$API/config" 2>/dev/null | python3 -c 'import json,sys; print("yes" if (json.load(sys.stdin).get("face_recognition") or {}).get("enabled") else "no")' 2>/dev/null || printf no)"
+  [[ "$enabled" == yes ]] || return 0
+  deadline=$((SECONDS + (NO_RESTART ? 0 : 180)))
+  while [[ ! -s "$landmark" ]] && (( SECONDS < deadline )); do sleep 5; done
+  [[ -s "$landmark" ]] || { echo "Face recognition is enabled but its models were not downloaded (Frigate needs internet access once)." >&2; return 1; }
+  started="$(date -d "$(docker inspect -f '{{.State.StartedAt}}' frigate)" +%s 2>/dev/null || printf 0)"
+  if (( $(stat -c %Y "$landmark") >= started )); then
+    if (( NO_RESTART )); then
+      echo "Face recognition models were downloaded after Frigate started; run 'frigate-helper restart' once so they load." >&2
+      return 1
+    fi
+    echo "Face recognition models were downloaded after Frigate started; restarting once so they load."
+    sleep 10
+    systemctl restart frigate
+    wait_healthy || return 1
+  fi
+  echo "Face recognition models are in place."
+}
+
 /usr/local/sbin/frigate-validate-config || fail "The Frigate config has a detector that is not on the Intel GPU/NPU."
 systemctl is-active --quiet frigate || fail "frigate.service is not running."
 echo "Waiting for the Frigate container to report healthy (first start can take a few minutes)"
 wait_healthy || fail "Frigate did not start cleanly."
+check_face_models || fail "Face recognition did not start cleanly."
 version="$(curl -fsS --max-time 10 "$API/version" 2>/dev/null || true)"
 [[ -n "$version" ]] || fail "The Frigate API did not answer on 127.0.0.1:5000."
 echo "Frigate ${version} is running."
@@ -721,6 +751,140 @@ check_vaapi || fail "VAAPI video decoding is not available on ${FRIGATE_GPU_NODE
 echo "[OK] Frigate ${version} is healthy; detection runs on the Intel $(detector_pids | awk '{print $2}' | sort -u | paste -sd/ -) and video decoding on the Intel GPU."
 HEALTHCHECK
 chmod 0755 /usr/local/sbin/frigate-healthcheck
+
+mkdir -p /usr/local/lib/frigate-helper
+cat >/usr/local/lib/frigate-helper/immich-faces-to-frigate.py <<'IMMICHPY'
+#!/usr/bin/env python3
+"""Import face crops from Immich's people into Frigate's Face Library.
+
+Installed by proxmox-frigate-helper. Run it in the LXC with:
+  frigate-helper import-faces-immich
+(it is copied into the Frigate container, which has cv2, numpy and requests).
+
+Asks for the Immich URL and an Immich API key (hidden, never stored),
+lists named people, then for each chosen person takes the largest, clearest
+faces Immich found, crops them with a margin so only that person's face is
+in the image, and uploads them to Frigate's /api/faces/<name>/register.
+Frigate then finds the face in each crop and adds it to the library.
+"""
+import getpass
+import re
+import sys
+
+import cv2
+import numpy as np
+import requests
+
+FRIGATE = "http://127.0.0.1:5000/api"
+MIN_FACE_PX = 120      # skip faces narrower than this in the preview image
+MARGIN = 0.45          # extra space around the face box, per side
+SCAN_ASSETS = 250      # how many of the person's photos to look through
+
+
+def ask(prompt, default=None):
+    val = input(f"{prompt}{f' [{default}]' if default is not None else ''}: ").strip()
+    return val or (default if default is not None else "")
+
+
+def main():
+    base = ask("Immich URL (e.g. https://immich.example or http://10.0.0.x:2283)").rstrip("/")
+    if not base.startswith("http"):
+        sys.exit("The URL must start with http:// or https://")
+    key = getpass.getpass("Immich API key (hidden): ").strip()
+    s = requests.Session()
+    s.headers["x-api-key"] = key
+    api = base + "/api"
+
+    r = s.get(f"{api}/people", params={"withHidden": "false", "size": 1000}, timeout=30)
+    if r.status_code in (401, 403):
+        sys.exit(f"Immich refused the key ({r.status_code}). It needs person.read, asset.read, asset.view and face.read.")
+    r.raise_for_status()
+    people = [p for p in r.json().get("people", []) if p.get("name")]
+    if not people:
+        sys.exit("No named people in Immich. Name people in Immich first.")
+    people.sort(key=lambda p: p["name"].lower())
+    for i, p in enumerate(people, 1):
+        print(f"  {i:3}. {p['name']}")
+    picks = ask("Numbers of the people to import (e.g. 1,4)")
+    try:
+        chosen = [people[int(x) - 1] for x in re.split(r"[ ,]+", picks) if x]
+    except (ValueError, IndexError):
+        sys.exit("Invalid selection.")
+    count = int(ask("Faces per person", "8"))
+
+    for person in chosen:
+        default_name = person["name"].split()[0]
+        name = ask(f"Name in Frigate for {person['name']}", default_name)
+        name = re.sub(r"[^A-Za-z0-9 _-]", "", name).strip()
+        if not name:
+            print("  skipped (empty name)")
+            continue
+        print(f"\n{person['name']} -> {name}: looking through photos...")
+
+        assets, page = [], 1
+        while len(assets) < SCAN_ASSETS and page:
+            r = s.post(f"{api}/search/metadata", json={"personIds": [person["id"]], "type": "IMAGE", "size": 100, "page": page}, timeout=60)
+            r.raise_for_status()
+            res = r.json().get("assets", {})
+            assets += res.get("items", [])
+            page = res.get("nextPage")
+            page = int(page) if page else None
+
+        candidates = []
+        for a in assets[:SCAN_ASSETS]:
+            fr = s.get(f"{api}/faces", params={"id": a["id"]}, timeout=30)
+            if fr.status_code != 200:
+                continue
+            for f in fr.json():
+                if (f.get("person") or {}).get("id") != person["id"]:
+                    continue
+                w = f["boundingBoxX2"] - f["boundingBoxX1"]
+                h = f["boundingBoxY2"] - f["boundingBoxY1"]
+                if f.get("imageWidth") and w >= MIN_FACE_PX * f["imageWidth"] / 1440:
+                    candidates.append((w * h / (f["imageWidth"] * f["imageHeight"]), a["id"], f))
+        candidates.sort(key=lambda c: c[0], reverse=True)
+        print(f"  {len(candidates)} usable faces in {len(assets[:SCAN_ASSETS])} photos; uploading up to {count}")
+
+        added = 0
+        for _, asset_id, f in candidates:
+            if added >= count:
+                break
+            tr = s.get(f"{api}/assets/{asset_id}/thumbnail", params={"size": "preview"}, timeout=60)
+            if tr.status_code != 200:
+                continue
+            img = cv2.imdecode(np.frombuffer(tr.content, np.uint8), cv2.IMREAD_COLOR)
+            if img is None:
+                continue
+            ih, iw = img.shape[:2]
+            sx, sy = iw / f["imageWidth"], ih / f["imageHeight"]
+            x1, y1 = f["boundingBoxX1"] * sx, f["boundingBoxY1"] * sy
+            x2, y2 = f["boundingBoxX2"] * sx, f["boundingBoxY2"] * sy
+            mx, my = (x2 - x1) * MARGIN, (y2 - y1) * MARGIN
+            crop = img[max(0, int(y1 - my)):min(ih, int(y2 + my)), max(0, int(x1 - mx)):min(iw, int(x2 + mx))]
+            if crop.size == 0 or (x2 - x1) < MIN_FACE_PX:
+                continue
+            ok, jpg = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+            if not ok:
+                continue
+            up = requests.post(f"{FRIGATE}/faces/{name}/register", files={"file": ("face.jpg", jpg.tobytes(), "image/jpeg")}, timeout=60)
+            msg = up.json().get("message", "") if up.headers.get("content-type", "").startswith("application/json") else up.text[:80]
+            if up.status_code == 200:
+                added += 1
+                print(f"  + {added}/{count}")
+            else:
+                print(f"  - skipped one photo: {msg}")
+        print(f"  {name}: added {added} faces")
+
+    print("\nDone. Check them in Frigate > Face Library and delete any that are wrong.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit("\nCancelled.")
+IMMICHPY
+chmod 0644 /usr/local/lib/frigate-helper/immich-faces-to-frigate.py
 
 cat >/usr/local/bin/frigate-helper <<'EOF'
 #!/usr/bin/env bash
@@ -831,22 +995,31 @@ PY
     systemctl restart frigate
     /usr/local/sbin/frigate-healthcheck
     ;;
-  set-camera-login)
+  set-camera-login|set-login)
     name="${2:-}"
-    [[ "$name" =~ ^[A-Za-z][A-Za-z0-9_]{0,30}$ ]] || { echo "Usage: frigate-helper set-camera-login NAME   (letters, digits, _; e.g. FRONT_DOOR)" >&2; exit 2; }
+    encode=1
+    [[ "${3:-}" == "--raw" ]] && encode=0
+    [[ "$name" =~ ^[A-Za-z][A-Za-z0-9_]{0,30}$ && ( -z "${3:-}" || "${3:-}" == "--raw" ) ]] || { echo "Usage: frigate-helper set-camera-login NAME [--raw]   (letters, digits, _; e.g. FRONT_DOOR; --raw stores the values as typed, for MQTT or other non-URL logins)" >&2; exit 2; }
     name="${name^^}"
-    [[ -t 0 ]] || { echo "Run this from an interactive shell; it prompts for the camera's username and password." >&2; exit 1; }
+    [[ -t 0 ]] || { echo "Run this from an interactive shell; it prompts for the username and password." >&2; exit 1; }
     read -r -p "Username for ${name}: " cam_user
     read -r -s -p "Password for ${name} (not shown): " cam_pass
     printf '\n'
     [[ -n "$cam_user" && -n "$cam_pass" ]] || { echo "Username and password are both required." >&2; exit 1; }
-    CAM_USER="$cam_user" CAM_PASS="$cam_pass" python3 - "$name" <<'PY'
+    CAM_USER="$cam_user" CAM_PASS="$cam_pass" CAM_ENCODE="$encode" python3 - "$name" <<'PY'
 import os, sys, urllib.parse
 name = sys.argv[1]
 path = "/etc/frigate-helper/secrets.env"
+encode = os.environ["CAM_ENCODE"] == "1"
+def value(raw):
+    if not encode:
+        if "\n" in raw:
+            sys.exit("Values cannot contain line breaks.")
+        return raw
+    return urllib.parse.quote(raw, safe="")
 values = {
-    f"FRIGATE_{name}_USER": urllib.parse.quote(os.environ["CAM_USER"], safe=""),
-    f"FRIGATE_{name}_PASSWORD": urllib.parse.quote(os.environ["CAM_PASS"], safe=""),
+    f"FRIGATE_{name}_USER": value(os.environ["CAM_USER"]),
+    f"FRIGATE_{name}_PASSWORD": value(os.environ["CAM_PASS"]),
 }
 try:
     existing = [l for l in open(path, encoding="utf-8").read().splitlines() if l.split("=", 1)[0] not in values]
@@ -857,10 +1030,17 @@ with open(path, "w", encoding="utf-8") as handle:
     handle.write("\n".join(existing + [f"{k}={v}" for k, v in values.items()]) + "\n")
 os.umask(old)
 os.chmod(path, 0o600)
-print(f"Saved FRIGATE_{name}_USER and FRIGATE_{name}_PASSWORD (URL-encoded) to {path}.")
+print(f"Saved FRIGATE_{name}_USER and FRIGATE_{name}_PASSWORD ({'URL-encoded, for stream URLs' if encode else 'as typed'}) to {path}.")
 print(f"Use them in config.yml as {{FRIGATE_{name}_USER}} and {{FRIGATE_{name}_PASSWORD}}.")
 PY
     echo "Restart Frigate to load them: frigate-helper restart"
+    ;;
+  import-faces-immich)
+    [[ -t 0 ]] || { echo "Run this from an interactive shell; it prompts for the Immich address and API key." >&2; exit 1; }
+    curl -fsS --max-time 10 http://127.0.0.1:5000/api/config | python3 -c 'import json,sys; sys.exit(0 if (json.load(sys.stdin).get("face_recognition") or {}).get("enabled") else 1)' \
+      || { echo "Face recognition is not enabled. Add 'face_recognition: {enabled: true, model_size: large}' to config.yml and restart Frigate first." >&2; exit 1; }
+    docker cp /usr/local/lib/frigate-helper/immich-faces-to-frigate.py frigate:/tmp/immich-faces-to-frigate.py >/dev/null
+    docker exec -it -w /opt/frigate frigate python3 /tmp/immich-faces-to-frigate.py
     ;;
   expose-api)
     case "${2:-}" in
@@ -899,7 +1079,7 @@ PY
     apt-get clean
     echo "Frigate version: ${before_version} -> $(running_version)"
     ;;
-  *) printf 'Usage: frigate-helper {status|restart|logs|healthcheck|update|pull|backup|password|init-config|set-detector GPU|NPU|set-camera-login NAME|expose-api on|off}\n' >&2; exit 2 ;;
+  *) printf 'Usage: frigate-helper {status|restart|logs|healthcheck|update|pull|backup|password|init-config|set-detector GPU|NPU|set-camera-login NAME [--raw]|import-faces-immich|expose-api on|off}\n' >&2; exit 2 ;;
 esac
 EOF
 chmod 0755 /usr/local/bin/frigate-helper
@@ -1043,7 +1223,7 @@ print_install_summary() {
   printf 'Recordings: /media/frigate inside the CT (separate mount point, excluded from vzdump backups).\n'
   printf 'Read-only check from the host: bash %s --check %s\n' "$0" "$target_ct"
   printf 'Update with a snapshot first: bash %s --update %s\n' "$0" "$target_ct"
-  printf 'Service helper: pct exec %s -- /usr/local/bin/frigate-helper {status|restart|logs|healthcheck|update|backup|password|set-detector|set-camera-login|expose-api}\n' "$target_ct"
+  printf 'Service helper: pct exec %s -- /usr/local/bin/frigate-helper {status|restart|logs|healthcheck|update|backup|password|set-detector|set-camera-login|import-faces-immich|expose-api}\n' "$target_ct"
   [[ -z "$SNAPSHOT_NAME" ]] || printf 'Rollback point: pct rollback %s %s (delete when satisfied: pct delsnapshot %s %s)\n' "$target_ct" "$SNAPSHOT_NAME" "$target_ct" "$SNAPSHOT_NAME"
   [[ -z "$root_password" ]] || printf 'Root console password: %s\n' "$root_password"
 }
@@ -1115,7 +1295,7 @@ run_check() {
   elif find_intel_npu_node >/dev/null; then check_report info "The host has an Intel NPU that this CT does not use (map it with --repair)."
   fi
 
-  if value="$(pct exec "$ct" -- /usr/local/sbin/frigate-healthcheck 2>&1)"; then
+  if value="$(pct exec "$ct" -- /usr/local/sbin/frigate-healthcheck --no-restart 2>&1)"; then
     check_report ok "Health check passed: $(tail -n1 <<<"$value")"
   else
     check_report warn "Health check failed: $(tail -n1 <<<"$value")"

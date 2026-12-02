@@ -12,7 +12,7 @@ A normal run creates a **new** Debian 13 LXC and does not modify existing guests
 ## Install
 
 ```bash
-curl -fL https://raw.githubusercontent.com/exelaguilar/proxmox-frigate-helper/v1.1.1/frigate-lxc-helper.sh -o /root/frigate-lxc-helper.sh
+curl -fL https://raw.githubusercontent.com/exelaguilar/proxmox-frigate-helper/v1.2.0/frigate-lxc-helper.sh -o /root/frigate-lxc-helper.sh
 less /root/frigate-lxc-helper.sh
 bash /root/frigate-lxc-helper.sh
 ```
@@ -86,8 +86,24 @@ frigate-helper password       # last generated admin password from the journal
 frigate-helper pull           # pull the configured image without restarting
 frigate-helper set-detector NPU          # or GPU; validates, restarts and runs the health check
 frigate-helper set-camera-login FRONT_DOOR  # prompts for the camera login; use {FRIGATE_FRONT_DOOR_USER} / {FRIGATE_FRONT_DOOR_PASSWORD} in config.yml
+frigate-helper set-camera-login MQTT --raw  # same, stored as typed (not URL-encoded), e.g. for mqtt: user/password
+frigate-helper import-faces-immich      # copy faces of people named in Immich into Frigate's Face Library
 frigate-helper expose-api on|off        # port 5000 (no login) for Home Assistant
 ```
+
+## Face recognition
+
+Enable it in `config.yml` (the large model runs on the Intel GPU through OpenVINO), then restart:
+
+```yaml
+face_recognition:
+  enabled: true
+  model_size: large
+```
+
+Frigate downloads the face models on that first start. The health check notices and restarts Frigate once so the models load; until then, recognition returns nothing.
+
+To seed the Face Library from Immich, create an Immich API key (Account Settings → API Keys, with `person.read`, `asset.read`, `asset.view` and `face.read`) and run `frigate-helper import-faces-immich`. It lists the people you've named in Immich, takes up to 8 faces each by default, and crops each face out before uploading it. Phone photos look different from a doorbell's view, so keep training from Frigate's **Train** tab afterwards; camera faces improve matches the most. Google Photos can't be read by scripts anymore. Download a few photos and upload them in the Face Library, or move them into Immich first.
 
 The service restarts on failure every 30 seconds. After 10 failed starts in 15 minutes it stays failed. Fix the cause, then run `systemctl reset-failed frigate && systemctl restart frigate`.
 

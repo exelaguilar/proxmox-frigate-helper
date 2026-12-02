@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0
+
+- `frigate-helper import-faces-immich`: imports faces from the people you've named in [Immich](https://immich.app) into Frigate's Face Library. It asks for the Immich address and an API key (typed hidden, never stored), picks the largest, clearest faces of each chosen person, crops each face out of the photo (so group photos don't add the wrong person), and uploads them through Frigate's face API.
+- Face recognition fix: on the first start with `face_recognition` enabled, Frigate downloads the face models in the background but builds the recognizer before they arrive, and recognition then silently returns nothing until the next restart. The health check (run by install, update, repair and `frigate-helper healthcheck`) now detects models that are newer than the running container and restarts Frigate once. The host's read-only `--check` reports it instead of restarting.
+- `frigate-helper set-camera-login NAME --raw` stores the username and password as typed instead of URL-encoded, for logins that aren't used inside stream URLs (MQTT, for example). `set-login` is an alias.
+
 ## 1.1.1
 
 - Fix the install/repair summary line, which printed the NPU device path instead of the detector device, and list the new `frigate-helper` commands in it.
