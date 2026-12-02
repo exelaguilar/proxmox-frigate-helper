@@ -1,8 +1,8 @@
 # Frigate NVR for Proxmox
 
-### Intel GPU object detection for your cameras, in an unprivileged Proxmox LXC.
+### Intel NPU/GPU object detection for your cameras, in an unprivileged Proxmox LXC.
 
-This personal helper creates a Debian 13 LXC that runs [Frigate](https://frigate.video)'s **official Docker image** under systemd. Object detection (OpenVINO) and video decoding (VAAPI) run on the host's Intel GPU, and nothing silently switches to CPU.
+This personal helper creates a Debian 13 LXC that runs [Frigate](https://frigate.video)'s **official Docker image** under systemd. Object detection (OpenVINO) runs on the host's Intel NPU or GPU, video decoding (VAAPI) runs on the Intel GPU, and nothing silently switches to CPU.
 
 > This is an independent personal project, not an official Proxmox, Frigate, or Proxmox Community Scripts helper. Review it before running it as root.
 
@@ -15,17 +15,17 @@ Community Scripts' rules forbid Docker in app scripts. Frigate only ships as a D
 - Install takes minutes, not an hour, and nothing is compiled.
 - It tracks `ghcr.io/blakeblackshear/frigate:stable`, so there is no version pin. `update` pulls the newest stable image.
 - The container is **unprivileged**, like [proxmox-ovms-helper](https://github.com/exelaguilar/proxmox-ovms-helper).
-- **GPU only.** Frigate uses a CPU detector whenever `detectors:` is missing. Here the service refuses to start unless every detector is `openvino` on `GPU`, and the health check proves the detector process holds the Intel render node.
+- **Never CPU.** Frigate uses a CPU detector whenever `detectors:` is missing. Here the service refuses to start unless every detector is `openvino` on `GPU` or `NPU`, and the health check proves the detector process holds that device.
 
 The trade-off: this helper can't be submitted to Community Scripts, and Frigate doesn't officially support LXC installs (it recommends a VM).
 
 ## What it sets up
 
 - An unprivileged Debian 13 LXC (`nesting=1,keyctl=1`) with Debian's `docker.io`.
-- The Intel render node from the host (detected by PCI vendor, not assumed), mapped to the LXC's `render` group.
-- Frigate on systemd (`frigate.service`) via `docker run`. A pre-start check enforces GPU-only detection.
+- The Intel render node and, on Core Ultra chips, the Intel NPU from the host (detected by PCI vendor, not assumed), mapped to the LXC's `render` group.
+- Frigate on systemd (`frigate.service`) via `docker run`. A pre-start check refuses CPU detection.
 - A separate recordings disk at `/media/frigate`, excluded from vzdump backups.
-- A starter config: OpenVINO SSDLite MobileNet v2 on `GPU`, `preset-vaapi` decoding, MQTT off, no cameras yet.
+- A starter config: OpenVINO SSDLite MobileNet v2 on the `NPU` (or `GPU` when there is no NPU), `preset-vaapi` decoding, MQTT off, no cameras yet.
 - Port 8971 (login required) on the LAN. Port 5000 (no login) stays inside the container unless you expose it for Home Assistant.
 - The same `--check`, `--update`, `--repair`, tty1 autologin and in-container `update` as the OVMS helper.
 
@@ -36,7 +36,7 @@ Default sizing: 6 cores, 8 GiB RAM, 2 GiB swap, 32 GiB root disk, 256 GiB record
 Run on the Proxmox VE host as root. Inspect the script before executing it. Download a tagged release rather than `main` so you know exactly which version you reviewed:
 
 ```bash
-curl -fL https://raw.githubusercontent.com/exelaguilar/proxmox-frigate-helper/v1.0.0/frigate-lxc-helper.sh -o /root/frigate-lxc-helper.sh
+curl -fL https://raw.githubusercontent.com/exelaguilar/proxmox-frigate-helper/v1.1.0/frigate-lxc-helper.sh -o /root/frigate-lxc-helper.sh
 less /root/frigate-lxc-helper.sh
 bash /root/frigate-lxc-helper.sh
 ```
@@ -45,8 +45,8 @@ When it finishes it prints the web UI address (`https://<CT-IP>:8971`) and the g
 
 | Command | What it does |
 | --- | --- |
-| `bash frigate-lxc-helper.sh --check <CTID>` | Read-only report: helper version, GPU-only config, service and container health, running version, GPU mapping, GPU health check, disk use. |
-| `bash frigate-lxc-helper.sh --update <CTID>` | Snapshots the LXC, then updates Debian/Docker, pulls the newest `stable` image, backs up the config if the image changed, and re-runs the GPU health check. |
+| `bash frigate-lxc-helper.sh --check <CTID>` | Read-only report: helper version, no-CPU detector config, service and container health, running version, GPU and NPU mappings, health check, disk use. |
+| `bash frigate-lxc-helper.sh --update <CTID>` | Snapshots the LXC, then updates Debian/Docker, pulls the newest `stable` image, backs up the config if the image changed, and re-runs the health check. |
 | `bash frigate-lxc-helper.sh --repair <CTID>` | Snapshots the LXC, then reinstalls Docker and the helper scripts. Config, database and recordings are kept. |
 
 More detail is in [Installation and operation](INSTALL.md).
@@ -56,7 +56,7 @@ More detail is in [Installation and operation](INSTALL.md).
 Install the [Frigate integration](https://docs.frigate.video/integrations/home-assistant) through HACS. Either:
 
 - use `https://<CT-IP>:8971` with a Frigate username and password, or
-- choose **Yes** to "Expose Frigate's unauthenticated API" in Advanced Setup, then use `http://<CT-IP>:5000`. Only do that on a trusted LAN.
+- run `frigate-helper expose-api on` in the container (or choose **Yes** in Advanced Setup), then use `http://<CT-IP>:5000`. Only do that on a trusted LAN.
 
 Frigate pairs well with the [OVMS vision model](https://github.com/exelaguilar/proxmox-ovms-helper): Frigate decides *when* a person or car shows up, and LLM Vision with OVMS describes *what* happened.
 

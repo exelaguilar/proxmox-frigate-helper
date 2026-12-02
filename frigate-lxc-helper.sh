@@ -5,7 +5,7 @@
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8
 
-readonly HELPER_VERSION="1.0.0"
+readonly HELPER_VERSION="1.1.0"
 readonly FRIGATE_IMAGE_DEFAULT="ghcr.io/blakeblackshear/frigate:stable"
 readonly DEFAULT_ROOTFS_GB=32
 readonly MIN_ROOTFS_GB=24
@@ -21,6 +21,7 @@ CTID=""
 CT_TOUCHED=0
 SNAPSHOT_NAME=""
 GPU_NODE=""
+NPU_NODE=""
 API_BIND="127.0.0.1"
 CHECK_PROBLEMS=0
 
@@ -189,17 +190,60 @@ ct_mapped_render_node() {
     }'
 }
 
-render_dev_slot() {
-  local config key index
-  config="$(pct config "$1")"
-  key="$(awk -F': ' '$1 ~ /^dev[0-9]+$/ && $2 ~ /\/dev\/dri\/renderD[0-9]+/ { print $1; exit }' <<<"$config")"
+# Prints the devN key already mapping a path that matches $2, or the first free
+# devN that is not $3 (so the GPU and NPU never get the same slot).
+dev_slot_for() {
+  local ct="$1" pattern="$2" exclude="${3:-}" config key index
+  config="$(pct config "$ct")"
+  key="$(awk -F': ' -v re="$pattern" '$1 ~ /^dev[0-9]+$/ && $2 ~ re { print $1; exit }' <<<"$config")"
   if [[ -z "$key" ]]; then
     for index in $(seq 0 255); do
+      [[ "dev${index}" == "$exclude" ]] && continue
       if ! grep -q "^dev${index}: " <<<"$config"; then key="dev${index}"; break; fi
     done
   fi
-  [[ -n "$key" ]] || die "No free devN slot on CT $1."
+  [[ -n "$key" ]] || die "No free devN slot on CT ${ct}."
   printf '%s' "$key"
+}
+
+render_dev_slot() {
+  dev_slot_for "$1" '/dev/dri/renderD[0-9]+'
+}
+
+npu_dev_slot() {
+  dev_slot_for "$1" '/dev/accel/accel[0-9]+' "$(render_dev_slot "$1")"
+}
+
+is_intel_npu_node() {
+  local node="$1" vendor_file
+  [[ "$node" =~ ^/dev/accel/accel[0-9]+$ && -c "$node" ]] || return 1
+  vendor_file="/sys/class/accel/$(basename "$node")/device/vendor"
+  [[ -r "$vendor_file" && "$(<"$vendor_file")" == 0x8086 ]]
+}
+
+find_intel_npu_node() {
+  local sys_node node
+  for sys_node in /sys/class/accel/accel*; do
+    [[ -e "$sys_node" ]] || continue
+    node="/dev/accel/$(basename "$sys_node")"
+    if is_intel_npu_node "$node"; then
+      printf '%s' "$node"
+      return 0
+    fi
+  done
+  return 1
+}
+
+ct_mapped_npu_node() {
+  pct config "$1" | awk -F': ' '
+    $1 ~ /^dev[0-9]+$/ {
+      n = split($2, parts, ",")
+      for (i = 1; i <= n; i++) {
+        item = parts[i]
+        sub(/^path=/, "", item)
+        if (item ~ /^\/dev\/accel\/accel[0-9]+$/) { print item; exit }
+      }
+    }'
 }
 
 features_need_change() {
@@ -252,6 +296,10 @@ validate_existing_ct() {
   GPU_NODE="$(ct_mapped_render_node "$candidate")"
   [[ -n "$GPU_NODE" ]] || die "LXC ${candidate} has no /dev/dri/renderD* mapping; refusing to modify it."
   is_intel_render_node "$GPU_NODE" || die "LXC ${candidate} maps ${GPU_NODE}, which is not an Intel render node on this host."
+  NPU_NODE="$(ct_mapped_npu_node "$candidate")"
+  if [[ -n "$NPU_NODE" ]]; then
+    is_intel_npu_node "$NPU_NODE" || die "LXC ${candidate} maps ${NPU_NODE}, which is not an Intel NPU on this host."
+  fi
   ct_running "$candidate" || die "LXC ${candidate} must be running before ${purpose}."
   os_info="$(pct exec "$candidate" -- bash -c '. /etc/os-release; printf "%s:%s" "$ID" "$VERSION_ID"' 2>/dev/null || true)"
   [[ "$os_info" == debian:13 ]] || die "Only Debian 13 containers are supported; CT ${candidate} reports '${os_info:-unknown}'."
@@ -349,7 +397,7 @@ valid_ipv4() {
 
 install_frigate() {
   local target_ct="$1"
-  local render_gid root_free_kib slot desired current needs_restart=0
+  local render_gid root_free_kib slot desired current npu_slot npu_desired needs_restart=0
   root_free_kib="$(pct exec "$target_ct" -- df -Pk / | awk 'NR == 2 { print $4 }')"
   [[ "$root_free_kib" =~ ^[0-9]+$ ]] || die "Could not determine free root-disk space inside CT ${target_ct}."
   (( root_free_kib >= 10 * 1024 * 1024 )) || die "CT ${target_ct} needs at least 10 GiB free on / for Docker and the Frigate image; it has $((root_free_kib / 1024 / 1024)) GiB."
@@ -358,6 +406,7 @@ install_frigate() {
     HELPER_VERSION="$HELPER_VERSION" \
     CTID="$target_ct" \
     GPU_NODE="$GPU_NODE" \
+    NPU_NODE="$NPU_NODE" \
     API_BIND="$API_BIND" \
     FRIGATE_IMAGE_DEFAULT="$FRIGATE_IMAGE_DEFAULT" \
     bash -s <<'IN_CONTAINER'
@@ -412,6 +461,7 @@ fi
 cat >/etc/frigate-helper/frigate.env <<EOF
 FRIGATE_IMAGE="${FRIGATE_IMAGE}"
 FRIGATE_GPU_NODE="${GPU_NODE}"
+FRIGATE_NPU_NODE="${NPU_NODE}"
 FRIGATE_RENDER_GID="${RENDER_GID}"
 FRIGATE_API_BIND="${API_BIND}"
 FRIGATE_SHM_SIZE="${FRIGATE_SHM_SIZE}"
@@ -419,16 +469,18 @@ FRIGATE_TMPFS_BYTES="${FRIGATE_TMPFS_BYTES}"
 FRIGATE_EXTRA_DOCKER_ARGS="${FRIGATE_EXTRA_DOCKER_ARGS}"
 EOF
 chmod 0644 /etc/frigate-helper/frigate.env
+[[ -e /etc/frigate-helper/secrets.env ]] || install -m 0600 /dev/null /etc/frigate-helper/secrets.env
 
 printf 'HELPER_VERSION=%s\nCTID=%s\nINSTALLED_AT=%s\n' "$HELPER_VERSION" "$CTID" "$STAMP" >/etc/frigate-helper/proxmox-helper-managed
 chmod 0644 /etc/frigate-helper/proxmox-helper-managed
 
 cat >/usr/local/sbin/frigate-validate-config <<'EOF'
 #!/usr/bin/env python3
-"""Refuse to start Frigate unless every object detector runs on the Intel GPU.
+"""Refuse to start Frigate unless every object detector runs on the Intel GPU
+or, when one is mapped into the container, the Intel NPU.
 
 Frigate falls back to a CPU detector when `detectors:` is missing, so a
-missing or non-GPU detector is an error here, not a default.
+missing or CPU detector is an error here, not a default.
 """
 import os
 import re
@@ -436,8 +488,24 @@ import sys
 
 import yaml
 
-GPU = re.compile(r"^GPU(\.\d+)?$")
 PATHS = ("/opt/frigate/config/config.yml", "/opt/frigate/config/config.yaml")
+
+
+def npu_mapped() -> bool:
+    node = ""
+    try:
+        with open("/etc/frigate-helper/frigate.env", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("FRIGATE_NPU_NODE="):
+                    node = line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        return False
+    return bool(node) and os.path.exists(node)
+
+
+ALLOWED = re.compile(r"^(GPU(\.\d+)?|NPU)$" if npu_mapped() else r"^GPU(\.\d+)?$")
+EXPECTED = "GPU or NPU" if npu_mapped() else "GPU"
+GPU = ALLOWED
 
 
 class Loader(yaml.SafeLoader):
@@ -466,7 +534,7 @@ def main() -> int:
             detector = detector or {}
             kind, device = detector.get("type"), str(detector.get("device", ""))
             if kind != "openvino" or not GPU.match(device):
-                problems.append(f"detector '{name}' is type={kind} device={device or '<unset>'}; expected type=openvino device=GPU")
+                problems.append(f"detector '{name}' is type={kind} device={device or '<unset>'}; expected type=openvino device={EXPECTED}")
     models = config.get("models")
     if isinstance(models, list):
         for index, model in enumerate(models):
@@ -474,13 +542,13 @@ def main() -> int:
                 found += 1
                 kind, _, target = str(device).partition(":")
                 if kind != "openvino" or not GPU.match(target):
-                    problems.append(f"models[{index}] uses device '{device}'; expected openvino:GPU")
+                    problems.append(f"models[{index}] uses device '{device}'; expected openvino:{EXPECTED}")
     if found == 0:
         problems.append("no object detector is defined, so Frigate would fall back to its CPU detector")
     if problems:
         for problem in problems:
             print(f"{path}: {problem}", file=sys.stderr)
-        print("This install is GPU-only. Fix the detector config, then run: systemctl restart frigate", file=sys.stderr)
+        print(f"Detection must run on the Intel {EXPECTED}, never the CPU. Fix the detector config, then run: systemctl restart frigate", file=sys.stderr)
         return 1
     return 0
 
@@ -498,6 +566,12 @@ set -Eeuo pipefail
 api_publish="127.0.0.1:5000:5000"
 [[ "${FRIGATE_API_BIND}" == 0.0.0.0 ]] && api_publish="5000:5000"
 read -r -a extra_args <<<"${FRIGATE_EXTRA_DOCKER_ARGS:-}"
+if [[ -n "${FRIGATE_NPU_NODE:-}" ]]; then
+  extra_args+=(--device "${FRIGATE_NPU_NODE}:${FRIGATE_NPU_NODE}")
+fi
+if [[ -s /etc/frigate-helper/secrets.env ]]; then
+  extra_args+=(--env-file /etc/frigate-helper/secrets.env)
+fi
 exec /usr/bin/docker run --rm --name frigate \
   --stop-timeout 30 \
   --shm-size "${FRIGATE_SHM_SIZE}" \
@@ -520,13 +594,17 @@ chmod 0755 /usr/local/sbin/frigate-run
 
 cat >/usr/local/sbin/frigate-healthcheck <<'HEALTHCHECK'
 #!/usr/bin/env bash
-# GPU-only Frigate health check: the container is healthy, every detector is
-# OpenVINO on GPU and holds the render node, and VAAPI decoding works.
+# No-CPU Frigate health check: the container is healthy, every detector is
+# OpenVINO on the Intel GPU (or the NPU, when mapped) and holds that device
+# node, and VAAPI decoding works on the GPU.
 set -Eeuo pipefail
 readonly API="http://127.0.0.1:5000/api"
 readonly WAIT_SECONDS=900
 # shellcheck disable=SC1091
 . /etc/frigate-helper/frigate.env
+ALLOWED_DEVICES='^GPU(\.[0-9]+)?$'
+[[ -n "${FRIGATE_NPU_NODE:-}" ]] && ALLOWED_DEVICES='^(GPU(\.[0-9]+)?|NPU)$'
+export ALLOWED_DEVICES
 
 fail() {
   journalctl -u frigate -n 40 --no-pager >&2 || true
@@ -557,48 +635,61 @@ wait_healthy() {
 
 check_api_detectors() {
   curl -fsS --max-time 10 "$API/config" | python3 -c '
-import json, re, sys
+import json, os, re, sys
 config = json.load(sys.stdin)
-gpu = re.compile(r"^GPU(\.\d+)?$")
+allowed = re.compile(os.environ["ALLOWED_DEVICES"])
 found = 0
 for name, det in (config.get("detectors") or {}).items():
     found += 1
     kind, device = det.get("type"), str(det.get("device", ""))
-    if kind != "openvino" or not gpu.match(device):
-        sys.exit(f"Running detector {name} is type={kind} device={device}, not openvino/GPU.")
+    if kind != "openvino" or not allowed.match(device):
+        sys.exit(f"Running detector {name} is type={kind} device={device}, not an allowed Intel device.")
 for model in config.get("models") or []:
     for device in model.get("devices") or []:
         found += 1
         kind, _, target = str(device).partition(":")
-        if kind != "openvino" or not gpu.match(target):
-            sys.exit(f"Running model device {device} is not openvino:GPU.")
+        if kind != "openvino" or not allowed.match(target):
+            sys.exit(f"Running model device {device} is not an allowed Intel device.")
 if not found:
     sys.exit("The running config has no detectors.")
 '
 }
 
+# Prints "<pid> <device>" for each running detector (device is GPU, NPU or ANY).
 detector_pids() {
-  curl -fsS --max-time 10 "$API/stats" | python3 -c '
+  local config stats
+  config="$(curl -fsS --max-time 10 "$API/config")" || return 1
+  stats="$(curl -fsS --max-time 10 "$API/stats")" || return 1
+  python3 -c '
 import json, sys
-stats = json.load(sys.stdin)
-pids = [str(d.get("pid")) for d in (stats.get("detectors") or {}).values() if d.get("pid")]
-print(" ".join(pids))
-'
+config, stats = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+devices = {name: str(d.get("device", "")) for name, d in (config.get("detectors") or {}).items()}
+for name, det in (stats.get("detectors") or {}).items():
+    if det.get("pid"):
+        device = devices.get(name, "ANY")
+        print(det["pid"], "NPU" if device == "NPU" else ("GPU" if device.startswith("GPU") else "ANY"))
+' "$config" "$stats"
 }
 
-check_detectors_on_gpu() {
-  local deadline=$((SECONDS + 180)) pids pid
+check_detectors_on_device() {
+  local deadline=$((SECONDS + 180)) lines pid device fds want
   while (( SECONDS < deadline )); do
-    pids="$(detector_pids 2>/dev/null || true)"
-    if [[ -n "$pids" ]]; then
-      for pid in $pids; do
+    lines="$(detector_pids 2>/dev/null || true)"
+    if [[ -n "$lines" ]]; then
+      while read -r pid device; do
         [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-        if ! docker exec frigate sh -c "ls -l /proc/${pid}/fd 2>/dev/null" | grep -q '/dev/dri/renderD'; then
-          echo "Detector process ${pid} has no /dev/dri/renderD* node open." >&2
+        fds="$(docker exec frigate sh -c "ls -l /proc/${pid}/fd 2>/dev/null" || true)"
+        case "$device" in
+          NPU) want='/dev/accel/accel' ;;
+          GPU) want='/dev/dri/renderD' ;;
+          *) want='/dev/(dri/renderD|accel/accel)' ;;
+        esac
+        if ! grep -Eq "$want" <<<"$fds"; then
+          echo "Detector process ${pid} (${device}) has no ${want}* node open." >&2
           return 1
         fi
-        echo "Detector process ${pid} holds the Intel render node."
-      done
+        echo "Detector process ${pid} holds the Intel ${device} device node."
+      done <<<"$lines"
       return 0
     fi
     sleep 5
@@ -617,17 +708,17 @@ check_vaapi() {
   grep -m1 -i 'Driver version' <<<"$output" || true
 }
 
-/usr/local/sbin/frigate-validate-config || fail "The Frigate config does not put every detector on the GPU."
+/usr/local/sbin/frigate-validate-config || fail "The Frigate config has a detector that is not on the Intel GPU/NPU."
 systemctl is-active --quiet frigate || fail "frigate.service is not running."
 echo "Waiting for the Frigate container to report healthy (first start can take a few minutes)"
 wait_healthy || fail "Frigate did not start cleanly."
 version="$(curl -fsS --max-time 10 "$API/version" 2>/dev/null || true)"
 [[ -n "$version" ]] || fail "The Frigate API did not answer on 127.0.0.1:5000."
 echo "Frigate ${version} is running."
-check_api_detectors || fail "The running Frigate config is not GPU-only."
-check_detectors_on_gpu || fail "Object detection is not running on the Intel GPU."
+check_api_detectors || fail "The running Frigate config has a detector that is not on the Intel GPU/NPU."
+check_detectors_on_device || fail "Object detection is not running on the Intel GPU/NPU."
 check_vaapi || fail "VAAPI video decoding is not available on ${FRIGATE_GPU_NODE} inside the Frigate container."
-echo "[OK] Frigate ${version} is healthy; detection and video decoding use the Intel GPU."
+echo "[OK] Frigate ${version} is healthy; detection runs on the Intel $(detector_pids | awk '{print $2}' | sort -u | paste -sd/ -) and video decoding on the Intel GPU."
 HEALTHCHECK
 chmod 0755 /usr/local/sbin/frigate-healthcheck
 
@@ -677,6 +768,8 @@ except ImportError:
     from frigate.const import CURRENT_CONFIG_VERSION
 print(CURRENT_CONFIG_VERSION)')"
     [[ "$config_version" =~ ^[0-9][0-9.a-z-]*$ ]] || { echo "Could not read the config version from ${FRIGATE_IMAGE}." >&2; exit 1; }
+    detector_device=GPU
+    [[ -n "${FRIGATE_NPU_NODE:-}" ]] && detector_device=NPU
     cat >/opt/frigate/config/config.yml <<CONFIG
 mqtt:
   enabled: false
@@ -684,7 +777,7 @@ mqtt:
 detectors:
   ov:
     type: openvino
-    device: GPU
+    device: ${detector_device}
 
 model:
   width: 300
@@ -701,7 +794,83 @@ cameras: {}
 
 version: ${config_version}
 CONFIG
-    echo "Wrote /opt/frigate/config/config.yml (OpenVINO on GPU, VAAPI decoding, no cameras yet)."
+    echo "Wrote /opt/frigate/config/config.yml (OpenVINO on ${detector_device}, VAAPI decoding, no cameras yet)."
+    ;;
+  set-detector)
+    device="${2:-}"
+    case "$device" in
+      GPU) ;;
+      NPU) [[ -n "${FRIGATE_NPU_NODE:-}" ]] || { echo "No NPU is mapped into this container. Run the host helper's --repair and choose to map the NPU." >&2; exit 1; } ;;
+      *) echo "Usage: frigate-helper set-detector {GPU|NPU}" >&2; exit 2 ;;
+    esac
+    backup_config
+    python3 - "$device" <<'PY'
+import re, sys
+path = "/opt/frigate/config/config.yml"
+device = sys.argv[1]
+lines = open(path, encoding="utf-8").read().split("\n")
+inside, changed = False, 0
+for i, line in enumerate(lines):
+    if re.match(r"^detectors:\s*$", line):
+        inside = True
+        continue
+    if inside and line and not line[0].isspace():
+        inside = False
+    if inside:
+        match = re.match(r"^(\s+device:\s*)(\S+)(.*)$", line)
+        if match:
+            lines[i] = f"{match.group(1)}{device}{match.group(3)}"
+            changed += 1
+if not changed:
+    sys.exit("No 'device:' lines found under a top-level 'detectors:' block; edit config.yml by hand.")
+open(path, "w", encoding="utf-8").write("\n".join(lines))
+print(f"Set {changed} detector(s) to {device}.")
+PY
+    /usr/local/sbin/frigate-validate-config
+    systemctl reset-failed frigate 2>/dev/null || true
+    systemctl restart frigate
+    /usr/local/sbin/frigate-healthcheck
+    ;;
+  set-camera-login)
+    name="${2:-}"
+    [[ "$name" =~ ^[A-Za-z][A-Za-z0-9_]{0,30}$ ]] || { echo "Usage: frigate-helper set-camera-login NAME   (letters, digits, _; e.g. FRONT_DOOR)" >&2; exit 2; }
+    name="${name^^}"
+    [[ -t 0 ]] || { echo "Run this from an interactive shell; it prompts for the camera's username and password." >&2; exit 1; }
+    read -r -p "Username for ${name}: " cam_user
+    read -r -s -p "Password for ${name} (not shown): " cam_pass
+    printf '\n'
+    [[ -n "$cam_user" && -n "$cam_pass" ]] || { echo "Username and password are both required." >&2; exit 1; }
+    CAM_USER="$cam_user" CAM_PASS="$cam_pass" python3 - "$name" <<'PY'
+import os, sys, urllib.parse
+name = sys.argv[1]
+path = "/etc/frigate-helper/secrets.env"
+values = {
+    f"FRIGATE_{name}_USER": urllib.parse.quote(os.environ["CAM_USER"], safe=""),
+    f"FRIGATE_{name}_PASSWORD": urllib.parse.quote(os.environ["CAM_PASS"], safe=""),
+}
+try:
+    existing = [l for l in open(path, encoding="utf-8").read().splitlines() if l.split("=", 1)[0] not in values]
+except FileNotFoundError:
+    existing = []
+old = os.umask(0o077)
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write("\n".join(existing + [f"{k}={v}" for k, v in values.items()]) + "\n")
+os.umask(old)
+os.chmod(path, 0o600)
+print(f"Saved FRIGATE_{name}_USER and FRIGATE_{name}_PASSWORD (URL-encoded) to {path}.")
+print(f"Use them in config.yml as {{FRIGATE_{name}_USER}} and {{FRIGATE_{name}_PASSWORD}}.")
+PY
+    echo "Restart Frigate to load them: frigate-helper restart"
+    ;;
+  expose-api)
+    case "${2:-}" in
+      on) bind=0.0.0.0 ;;
+      off) bind=127.0.0.1 ;;
+      *) echo "Usage: frigate-helper expose-api {on|off}   (port 5000, no login)" >&2; exit 2 ;;
+    esac
+    sed -i "s|^FRIGATE_API_BIND=.*|FRIGATE_API_BIND=\"${bind}\"|" /etc/frigate-helper/frigate.env
+    systemctl restart frigate
+    echo "Port 5000 now bound to ${bind}."
     ;;
   update)
     export DEBIAN_FRONTEND=noninteractive
@@ -730,7 +899,7 @@ CONFIG
     apt-get clean
     echo "Frigate version: ${before_version} -> $(running_version)"
     ;;
-  *) printf 'Usage: frigate-helper {status|restart|logs|healthcheck|update|pull|backup|password|init-config}\n' >&2; exit 2 ;;
+  *) printf 'Usage: frigate-helper {status|restart|logs|healthcheck|update|pull|backup|password|init-config|set-detector GPU|NPU|set-camera-login NAME|expose-api on|off}\n' >&2; exit 2 ;;
 esac
 EOF
 chmod 0755 /usr/local/bin/frigate-helper
@@ -803,6 +972,13 @@ IN_CONTAINER
   desired="path=${GPU_NODE},uid=0,gid=${render_gid},mode=0660"
   current="$(ct_config_value "$target_ct" "$slot")"
   [[ "$current" == "$desired" ]] || needs_restart=1
+  npu_slot=""
+  npu_desired=""
+  if [[ -n "$NPU_NODE" ]]; then
+    npu_slot="$(npu_dev_slot "$target_ct")"
+    npu_desired="path=${NPU_NODE},uid=0,gid=${render_gid},mode=0660"
+    [[ "$(ct_config_value "$target_ct" "$npu_slot")" == "$npu_desired" ]] || needs_restart=1
+  fi
   features_need_change "$target_ct" && needs_restart=1
   if (( needs_restart )); then
     pct exec "$target_ct" -- systemctl stop frigate.service >/dev/null 2>&1 || true
@@ -813,13 +989,20 @@ IN_CONTAINER
     ensure_lxc_features "$target_ct"
     msg_info "Mapping ${GPU_NODE} as ${slot} to the LXC render group (GID ${render_gid})"
     pct set "$target_ct" "--${slot}" "$desired"
+    if [[ -n "$NPU_NODE" ]]; then
+      msg_info "Mapping NPU ${NPU_NODE} as ${npu_slot} to the LXC render group (GID ${render_gid})"
+      pct set "$target_ct" "--${npu_slot}" "$npu_desired"
+    fi
     pct start "$target_ct"
-    wait_for_ct "$target_ct" || die "CT ${target_ct} did not restart after applying its render-group mapping."
+    wait_for_ct "$target_ct" || die "CT ${target_ct} did not restart after applying its device mappings."
   else
-    msg_ok "GPU mapping (${slot}) and LXC features already correct; no container restart needed"
+    msg_ok "Device mappings and LXC features already correct; no container restart needed"
   fi
 
   pct exec "$target_ct" -- test -c "$GPU_NODE" || die "${GPU_NODE} is not present inside CT ${target_ct}."
+  if [[ -n "$NPU_NODE" ]]; then
+    pct exec "$target_ct" -- test -c "$NPU_NODE" || die "${NPU_NODE} is not present inside CT ${target_ct}."
+  fi
   msg_info "Checking that Docker can run containers inside CT ${target_ct}"
   pct exec "$target_ct" -- docker info >/dev/null || die "Docker is not working inside CT ${target_ct}. See: pct exec ${target_ct} -- journalctl -u docker -n 50"
   msg_info "Pulling the Frigate image (about 3 GB on first install)"
@@ -843,7 +1026,7 @@ print_install_summary() {
   local target_ct="$1" ct_hostname="$2" root_password="${3:-}" ct_ip admin_password=""
   ct_ip="$(pct exec "$target_ct" -- hostname -I 2>/dev/null | awk '{ print $1 }' || true)"
   admin_password="$(pct exec "$target_ct" -- /usr/local/bin/frigate-helper password 2>/dev/null | sed -n 's/^Last generated password: //p' || true)"
-  msg_ok "Frigate is healthy; object detection and video decoding use the Intel GPU."
+  msg_ok "Frigate is healthy; object detection runs on the Intel ${NPU_NODE:+NPU}${NPU_NODE:-GPU} and video decoding on the Intel GPU."
   printf '\nContainer: %s (%s); render device: %s\n' "$target_ct" "$ct_hostname" "$GPU_NODE"
   printf 'Web UI (login required): https://%s:8971\n' "${ct_ip:-<CT-IP>}"
   if [[ -n "$admin_password" ]]; then
@@ -892,7 +1075,7 @@ run_check() {
   fi
 
   if value="$(pct exec "$ct" -- /usr/local/sbin/frigate-validate-config 2>&1)"; then
-    check_report ok "Config puts every detector on the GPU."
+    check_report ok "Config puts every detector on the Intel GPU/NPU (never the CPU)."
   else
     check_report warn "Config is not GPU-only: ${value}"
   fi
@@ -926,11 +1109,16 @@ run_check() {
   if [[ -n "$mapped_gid" && "$mapped_gid" == "$render_gid" ]]; then check_report ok "Mapping GID ${mapped_gid} matches the container render group."
   else check_report warn "Mapping GID '${mapped_gid:-unset}' does not match container render group '${render_gid:-unknown}'."
   fi
+  node="$(ct_mapped_npu_node "$ct")"
+  if [[ -n "$node" ]] && is_intel_npu_node "$node"; then check_report ok "$(npu_dev_slot "$ct") maps Intel NPU ${node}."
+  elif [[ -n "$node" ]]; then check_report warn "NPU mapping ${node} is not an Intel NPU on this host."
+  elif find_intel_npu_node >/dev/null; then check_report info "The host has an Intel NPU that this CT does not use (map it with --repair)."
+  fi
 
   if value="$(pct exec "$ct" -- /usr/local/sbin/frigate-healthcheck 2>&1)"; then
-    check_report ok "GPU health check passed (detector holds the render node; VAAPI decoding works)."
+    check_report ok "Health check passed: $(tail -n1 <<<"$value")"
   else
-    check_report warn "GPU health check failed: $(tail -n1 <<<"$value")"
+    check_report warn "Health check failed: $(tail -n1 <<<"$value")"
   fi
 
   value="$(pct exec "$ct" -- df -Pk / 2>/dev/null | awk 'NR == 2 { print $4 }' || true)"
@@ -1013,13 +1201,21 @@ if [[ "$ACTION" == repair ]]; then
   CTID="$TARGET_CT"
   validate_existing_ct "$CTID" repair
   API_BIND="$(pct exec "$CTID" -- bash -c '. /etc/frigate-helper/frigate.env 2>/dev/null; printf "%s" "${FRIGATE_API_BIND:-127.0.0.1}"' 2>/dev/null || printf '127.0.0.1')"
+  if [[ -z "$NPU_NODE" ]] && HOST_NPU="$(find_intel_npu_node)"; then
+    if whiptail --backtitle "$BACKTITLE" --title "INTEL NPU FOUND" \
+      --yesno "This host has an Intel NPU (${HOST_NPU}) that CT ${CTID} does not use yet.
+
+Map it into the container? Frigate recommends the NPU for object detection on Core Ultra chips, which leaves the GPU for video decoding and other work. Your detector config is not changed; switch it afterwards with: frigate-helper set-detector NPU" 14 78; then
+      NPU_NODE="$HOST_NPU"
+    fi
+  fi
   if ! whiptail --backtitle "$BACKTITLE" --title "REPAIR EXISTING CONTAINER" \
     --yesno "Reinstall Docker and the helper scripts inside CT ${CTID} (${EXISTING_HOSTNAME})?
 
 - A snapshot is taken first (you can roll back).
 - Replaced helper files are backed up to /var/backups/frigate-helper/ in the CT.
 - Your Frigate config, database and recordings are not touched.
-- GPU node: ${GPU_NODE}. The CT restarts only if its mapping or features need changes.
+- GPU node: ${GPU_NODE}; NPU node: ${NPU_NODE:-not mapped}. The CT restarts only if its mappings or features need changes.
 - Frigate is unavailable while it restarts.
 
 No new container will be created." 18 80; then
@@ -1030,13 +1226,18 @@ No new container will be created." 18 80; then
   CT_TOUCHED=1
   install_frigate "$CTID"
   update_notes_version "$CTID"
-  msg_ok "Repair completed; GPU detection and decoding were validated."
+  msg_ok "Repair completed; detection and decoding were validated on Intel hardware."
   print_install_summary "$CTID" "$(ct_config_value "$CTID" hostname)"
   exit 0
 fi
 
 GPU_NODE="$(find_intel_render_node)" || die "No Intel /dev/dri/renderD* node was found on the host. No changes made."
 msg_info "Intel render node: ${GPU_NODE}"
+if NPU_NODE="$(find_intel_npu_node)"; then
+  msg_info "Intel NPU: ${NPU_NODE} (object detection will use it by default)"
+else
+  NPU_NODE=""
+fi
 start_script
 
 AUTO_ID="$(available_id)"
@@ -1063,6 +1264,13 @@ if [[ "$MODE" == advanced ]]; then
 
 The Home Assistant Frigate integration can use it without a login. Anyone who can reach port 5000 gets full control of Frigate, so only say Yes on a trusted network. No keeps port 5000 inside the container; Home Assistant can still use port 8971 with a Frigate user." 15 78; then
     API_BIND="0.0.0.0"
+  fi
+  if [[ -n "$NPU_NODE" ]] && ! whiptail --backtitle "$BACKTITLE" --title "OBJECT DETECTION DEVICE" \
+    --yes-button "NPU" --no-button "GPU" \
+    --yesno "Run object detection on the Intel NPU (${NPU_NODE}) or the GPU?
+
+Frigate recommends the NPU on Core Ultra chips; video decoding stays on the GPU either way. Detection never runs on the CPU." 12 78; then
+    NPU_NODE=""
   fi
 else
   NEW_CTID="$AUTO_ID"
@@ -1134,12 +1342,12 @@ CPU: ${CORES} cores    RAM: ${MEMORY} MiB    Swap: ${SWAP} MiB
 Root disk: ${ROOTFS_GB} GiB on ${ROOT_STORAGE}
 Recordings: ${MEDIA_GB} GiB on ${ROOT_STORAGE} at /media/frigate (not in vzdump backups)
 Network: ${NET0}
-GPU render node: ${GPU_NODE}
+GPU render node: ${GPU_NODE}    NPU: ${NPU_NODE:-not used}
 Port 5000 (no login): $([[ "$API_BIND" == 0.0.0.0 ]] && printf 'exposed on LAN' || printf 'container-only')
 
 Template: ${TEMPLATE} ($([[ "$TEMPLATE_PRESENT" == 1 ]] && printf 'already cached' || printf 'will download to %s' "$TEMPLATE_STORAGE"))
 Frigate: ${FRIGATE_IMAGE_DEFAULT} (~3 GB, pulled during install)
-Validation: GPU-only detection and VAAPI decoding; install stops on failure and never uses CPU detection.
+Validation: detection on the Intel ${NPU_NODE:+NPU}${NPU_NODE:-GPU}, VAAPI decoding on the GPU; install stops on failure and never uses CPU detection.
 
 No container is created and no template is downloaded until you confirm. Existing guests are not modified."
 if ! whiptail --backtitle "$BACKTITLE" --title "CONFIRM INSTALLATION" --yesno "$PLAN" 26 80; then

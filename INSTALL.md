@@ -5,14 +5,14 @@ A normal run creates a **new** Debian 13 LXC and does not modify existing guests
 ## Requirements
 
 - Proxmox VE 8.4+ (8.x) or 9.x on amd64.
-- An Intel GPU with a host render node (`/dev/dri/renderD*`). The helper picks the render node whose PCI vendor is Intel.
+- An Intel GPU with a host render node (`/dev/dri/renderD*`). The helper picks the render node whose PCI vendor is Intel. An Intel NPU (`/dev/accel/accel*`, Core Ultra) is optional; when present it is used for detection by default.
 - Storage with `rootdir` content (for example `local-lvm`) with room for the root and recordings disks, plus storage with `vztmpl` content for the Debian template.
 - An interactive root shell on the host. `--check` also works non-interactively.
 
 ## Install
 
 ```bash
-curl -fL https://raw.githubusercontent.com/exelaguilar/proxmox-frigate-helper/v1.0.0/frigate-lxc-helper.sh -o /root/frigate-lxc-helper.sh
+curl -fL https://raw.githubusercontent.com/exelaguilar/proxmox-frigate-helper/v1.1.0/frigate-lxc-helper.sh -o /root/frigate-lxc-helper.sh
 less /root/frigate-lxc-helper.sh
 bash /root/frigate-lxc-helper.sh
 ```
@@ -23,37 +23,37 @@ The installer shows a plan and creates nothing until you confirm. It then:
 
 1. Creates the unprivileged LXC with the recordings disk as `mp0` (`backup=0`) and sets a random root password over stdin.
 2. Installs Debian's `docker.io`, `python3-yaml` and the helper scripts, and upgrades Debian.
-3. Maps the Intel render node to the container's `render` group, restarting the container once.
+3. Maps the Intel render node (and NPU, if any) to the container's `render` group, restarting the container once.
 4. Pulls `ghcr.io/blakeblackshear/frigate:stable` (about 3 GB).
 5. Writes a starter `/opt/frigate/config/config.yml` if there isn't one. The config `version:` is read from the pulled image, so Frigate doesn't run a migration on first start.
 6. Starts Frigate and runs the GPU health check. On failure the container is kept for diagnosis. Use `--repair` instead of rerunning the installer.
 
-## GPU-only behaviour
+## No-CPU detection
 
 `frigate.service` runs `/usr/local/sbin/frigate-validate-config` before every start. It reads `config.yml` and refuses to start Frigate unless:
 
-- every entry under `detectors:` is `type: openvino` with `device: GPU` (or `GPU.<n>`), or every device under the newer `models:` syntax is `openvino:GPU`, and
+- every entry under `detectors:` is `type: openvino` with `device: GPU` (or `GPU.<n>`), or `NPU` when the NPU is mapped; or every device under the newer `models:` syntax is `openvino:GPU` / `openvino:NPU`, and
 - at least one detector is defined. Frigate falls back to a CPU detector when `detectors:` is missing.
 
-If you change detectors in the web UI and the result isn't GPU-only, Frigate won't start again until it is. The error is in `journalctl -u frigate`.
+If you change detectors in the web UI and the result would run on the CPU, Frigate won't start again until it is. The error is in `journalctl -u frigate`.
 
 `frigate-healthcheck` (used by install, update, repair and `--check`) then confirms that:
 
 - the container reports `healthy` and the API answers;
-- the running config (`/api/config`) is GPU-only;
-- every detector process listed in `/api/stats` has `/dev/dri/renderD*` open, which shows OpenVINO is on the GPU;
+- the running config (`/api/config`) has no CPU detectors;
+- every detector process listed in `/api/stats` has its device open (`/dev/accel/accel*` for NPU, `/dev/dri/renderD*` for GPU), which shows OpenVINO really runs there;
 - `vainfo` inside the container lists H.264 decode on the render node, so VAAPI decoding works.
 
 ## Check, update and repair
 
 ```bash
 bash /root/frigate-lxc-helper.sh --check <CTID>     # read-only; exits 1 if anything needs attention
-bash /root/frigate-lxc-helper.sh --update <CTID>    # snapshot, then update + GPU health check
+bash /root/frigate-lxc-helper.sh --update <CTID>    # snapshot, then update + health check
 bash /root/frigate-lxc-helper.sh --repair <CTID>    # snapshot, then reinstall Docker + helper scripts
 ```
 
 - **`--update`** takes a snapshot named `frigate-update-<timestamp>`, then runs the in-container `update`. That upgrades Debian and Docker and pulls the newest `stable` image. If the image changed, it backs up `/opt/frigate/config` (without `model_cache`) to `/var/backups/frigate-helper/`. It then restarts Frigate, runs the health check, and removes unused images. A new major Frigate release can change its config format. Frigate migrates the config and database on first start, and the snapshot and config backup are your way back.
-- **`--repair`** takes a snapshot, backs up each helper file it replaces, reinstalls Docker and the scripts, and keeps your port-5000 choice and your Frigate config, database and recordings. The container restarts only if its GPU mapping or features need to change.
+- **`--repair`** takes a snapshot, backs up each helper file it replaces, reinstalls Docker and the scripts, and keeps your port-5000 choice and your Frigate config, database and recordings. It offers to map the Intel NPU if the container does not have it yet. The container restarts only if its device mappings or features need to change.
 
 Snapshots include the recordings disk and are not removed automatically. Delete them with `pct delsnapshot <CTID> <snapshot>` once you're happy with the result.
 
@@ -69,14 +69,14 @@ Snapshots include the recordings disk and are not removed automatically. Delete 
 | `FRIGATE_TMPFS_BYTES` | `1000000000` | Size of the in-memory `/tmp/cache` for recording segments. |
 | `FRIGATE_EXTRA_DOCKER_ARGS` | empty | Extra `docker run` arguments, for example another `--device`. |
 
-`FRIGATE_GPU_NODE` and `FRIGATE_RENDER_GID` are managed by the helper. After editing, run `systemctl restart frigate`.
+`FRIGATE_GPU_NODE`, `FRIGATE_NPU_NODE` and `FRIGATE_RENDER_GID` are managed by the helper. Camera logins live in `/etc/frigate-helper/secrets.env` (mode 0600); set them with `frigate-helper set-camera-login`. After editing, run `systemctl restart frigate`.
 
 ## Console and commands
 
 The tty1 console logs in as root automatically. Inside the LXC:
 
 ```bash
-update                        # Debian + Docker + newest Frigate stable image, then GPU health check
+update                        # Debian + Docker + newest Frigate stable image, then health check
 frigate-helper status
 frigate-helper restart
 frigate-helper logs
@@ -84,6 +84,9 @@ frigate-helper healthcheck
 frigate-helper backup         # tar.gz of /opt/frigate/config into /var/backups/frigate-helper/
 frigate-helper password       # last generated admin password from the journal
 frigate-helper pull           # pull the configured image without restarting
+frigate-helper set-detector NPU          # or GPU; validates, restarts and runs the health check
+frigate-helper set-camera-login FRONT_DOOR  # prompts for the camera login; use {FRIGATE_FRONT_DOOR_USER} / {FRIGATE_FRONT_DOOR_PASSWORD} in config.yml
+frigate-helper expose-api on|off        # port 5000 (no login) for Home Assistant
 ```
 
 The service restarts on failure every 30 seconds. After 10 failed starts in 15 minutes it stays failed. Fix the cause, then run `systemctl reset-failed frigate && systemctl restart frigate`.

@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.0
+
+- Intel NPU support (Core Ultra). The helper finds the NPU by PCI vendor (`/dev/accel/accel*`) and maps it into the container. New installs run detection on the NPU by default (Frigate's recommendation on Core Ultra), and video decoding stays on the GPU. `--repair` offers to map the NPU into existing containers.
+- The pre-start check allows `device: NPU` when the NPU is mapped. It still refuses CPU detection and configs without detectors.
+- The health check verifies that each detector process holds the device its config names: `/dev/accel/accel*` for NPU, `/dev/dri/renderD*` for GPU.
+- `frigate-helper set-detector GPU|NPU`: switches the detector device, then validates, restarts and runs the health check.
+- `frigate-helper set-camera-login NAME`: prompts for a camera's username and password and stores them, URL-encoded, in `/etc/frigate-helper/secrets.env` (mode 0600) as `FRIGATE_<NAME>_USER` / `FRIGATE_<NAME>_PASSWORD`, for use as `{FRIGATE_<NAME>_USER}` in `config.yml`. The values never appear in the config or the shell history.
+- `frigate-helper expose-api on|off`: exposes port 5000 for Home Assistant, or takes it back off the LAN.
+- `--check` reports the NPU mapping.
+
 ## 1.0.0
 
 First release.
