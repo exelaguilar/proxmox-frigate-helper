@@ -1114,8 +1114,8 @@ TEMPLATE_STORAGE="$(choose_storage 'Debian template' vztmpl local "$MIN_TEMPLATE
 
 msg_info "Refreshing Proxmox template catalog"
 pveam update
-TEMPLATE="$(pveam available --section system | awk 'NF >= 2 && $2 ~ /^debian-13-standard_/ { print $2 }' | sort -V | tail -n1)"
-[[ -n "$TEMPLATE" ]] || die "Could not find a Debian 13 LXC template."
+TEMPLATE="$(pveam available --section system | awk 'NF >= 2 && $2 ~ /^debian-13-standard_.*_amd64\.tar\.(zst|gz|xz)$/ { print $2 }' | sort -V | tail -n1)"
+[[ -n "$TEMPLATE" ]] || die "Could not find a Debian 13 amd64 LXC template."
 TEMPLATE_VOL="${TEMPLATE_STORAGE}:vztmpl/${TEMPLATE}"
 TEMPLATE_PATH="$(pvesm path "$TEMPLATE_VOL" 2>/dev/null || true)"
 TEMPLATE_PRESENT=0
