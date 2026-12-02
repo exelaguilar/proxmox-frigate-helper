@@ -670,7 +670,12 @@ case "${1:-}" in
       exit 0
     fi
     config_version="$(docker run --rm --entrypoint python3 --workdir /opt/frigate "${FRIGATE_IMAGE}" \
-      -c 'from frigate.const import CURRENT_CONFIG_VERSION; print(CURRENT_CONFIG_VERSION)')"
+      -c '
+try:
+    from frigate.util.config import CURRENT_CONFIG_VERSION
+except ImportError:
+    from frigate.const import CURRENT_CONFIG_VERSION
+print(CURRENT_CONFIG_VERSION)')"
     [[ "$config_version" =~ ^[0-9][0-9.a-z-]*$ ]] || { echo "Could not read the config version from ${FRIGATE_IMAGE}." >&2; exit 1; }
     cat >/opt/frigate/config/config.yml <<CONFIG
 mqtt:
