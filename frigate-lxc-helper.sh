@@ -390,7 +390,7 @@ done
 
 apt-get update
 apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade -y
-apt-get install -y --no-install-recommends ca-certificates curl docker.io python3 python3-yaml
+apt-get install -y --no-install-recommends ca-certificates curl docker.io docker-cli python3 python3-yaml
 systemctl enable --now docker.service
 
 mkdir -p /etc/frigate-helper /opt/frigate/config /media/frigate
